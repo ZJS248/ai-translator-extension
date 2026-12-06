@@ -1,5 +1,5 @@
 /**
- * background 消息路由。翻译 API 调用、缓存读写、设置读写全部在这里完成。
+ * background 消息路由。翻译 API 调用、缓存读写、设置读写、优先级顺延与重新检测全部在这里完成。
  * 内容脚本只发送 batchId + 文本，永远拿不到 apiKey。
  */
 (function (root) {
@@ -10,6 +10,39 @@
   let settingsCache = null;
   let settingsCacheAt = 0;
 
+  // 运行时服务健康状态：providerId -> { status: 'ok'|'failed', error, latencyMs, checkedAt }
+  const providerHealth = new Map();
+
+  function setProviderHealth(providerId, patch) {
+    if (!providerId) return;
+    const prev = providerHealth.get(providerId) || {};
+    providerHealth.set(providerId, {
+      status: patch.status || prev.status || 'unknown',
+      error: patch.error !== undefined ? String(patch.error || '') : (prev.error || ''),
+      latencyMs: patch.latencyMs !== undefined ? Number(patch.latencyMs) || 0 : (prev.latencyMs || 0),
+      checkedAt: patch.checkedAt || Date.now()
+    });
+  }
+
+  function getHealthSnapshot() {
+    const out = {};
+    for (const [id, info] of providerHealth.entries()) {
+      out[id] = { ...info };
+    }
+    return out;
+  }
+
+  async function broadcastSettingsUpdated() {
+    try {
+      const tabs = await chrome.tabs.query({});
+      for (const tab of tabs || []) {
+        if (tab && tab.id && /^https?:\/\//i.test(tab.url || '')) {
+          contextMenus.sendToTab(tab.id, { type: 'settingsUpdated' });
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   async function getSettings(force) {
     const now = Date.now();
     if (!force && settingsCache && now - settingsCacheAt < 3000) return settingsCache;
@@ -17,8 +50,6 @@
       const data = await chrome.storage.local.get('settings');
       settingsCache = settingsLib.sanitize(data.settings);
     } catch (err) {
-      // 极少数环境 storage 不可用（例如测试用单进程 Chrome）。使用内存设置兜底，
-      // 保证翻译功能仍然可用。
       logger.warn('chrome.storage.local 不可用，使用内存设置', err);
       settingsCache = settingsCache || settingsLib.sanitize({});
     }
@@ -36,6 +67,71 @@
     settingsCache = clean;
     settingsCacheAt = Date.now();
     return clean;
+  }
+
+  async function switchActiveProvider(providerId, healthPatch) {
+    if (healthPatch && providerId) {
+      setProviderHealth(providerId, healthPatch);
+    }
+    const cur = await getSettings(true);
+    let clean = cur;
+    if (providerId && cur.activeProviderId !== providerId) {
+      clean = await saveSettings({ ...cur, activeProviderId: providerId });
+      await broadcastSettingsUpdated();
+    }
+    return {
+      settings: clean,
+      publicSettings: settingsLib.toPublicSettings(clean),
+      providerHealth: getHealthSnapshot()
+    };
+  }
+
+  /**
+   * 从最高优先级（#1）开始依次探测，直到找到第一个可用服务并设为当前激活服务。
+   */
+  async function redetectProviders(options) {
+    options = options || {};
+    const timeoutMs = Number(options.timeoutMs) || 8000;
+    const settings = await getSettings(true);
+    const list = Array.isArray(settings.providers) ? settings.providers : [];
+    const results = [];
+
+    for (const p of list) {
+      providerHealth.delete(p.id);
+    }
+
+    for (const p of list) {
+      const probe = await apiClient.probeProvider(settings, p, { timeoutMs });
+      results.push(probe);
+      if (probe.ok) {
+        setProviderHealth(p.id, { status: 'ok', error: '', latencyMs: probe.latencyMs });
+        let clean = settings;
+        if (settings.activeProviderId !== p.id) {
+          clean = await saveSettings({ ...settings, activeProviderId: p.id });
+        }
+        await broadcastSettingsUpdated();
+        return {
+          ok: true,
+          activeProviderId: p.id,
+          activeProviderName: p.name,
+          results,
+          settings: clean,
+          publicSettings: settingsLib.toPublicSettings(clean),
+          providerHealth: getHealthSnapshot()
+        };
+      }
+      setProviderHealth(p.id, { status: 'failed', error: probe.error, latencyMs: probe.latencyMs });
+    }
+
+    await broadcastSettingsUpdated();
+    return {
+      ok: false,
+      error: '所有翻译服务均不可用：\n' + results.map((r) => `• ${r.name}: ${r.error}`).join('\n'),
+      results,
+      settings,
+      publicSettings: settingsLib.toPublicSettings(settings),
+      providerHealth: getHealthSnapshot()
+    };
   }
 
   function replyOk(sendResponse, data) {
@@ -59,24 +155,99 @@
       .then(async () => {
         switch (message.type) {
           case 'settings.get':
-            return { settings: await getSettings(true) };
+            return { settings: await getSettings(true), providerHealth: getHealthSnapshot() };
           case 'settings.save': {
             const clean = await saveSettings(message.settings);
-            try {
-              const tabs = await chrome.tabs.query({});
-              for (const tab of tabs || []) {
-                if (tab && tab.id && /^https?:\/\//i.test(tab.url || '')) {
-                  contextMenus.sendToTab(tab.id, { type: 'settingsUpdated' });
-                }
-              }
-            } catch (e) { /* ignore */ }
-            return { settings: clean };
+            await broadcastSettingsUpdated();
+            return { settings: clean, providerHealth: getHealthSnapshot() };
+          }
+          case 'settings.setActiveProvider': {
+            const cur = await getSettings(true);
+            const clean = await saveSettings({ ...cur, activeProviderId: message.providerId });
+            await broadcastSettingsUpdated();
+            return {
+              settings: clean,
+              publicSettings: settingsLib.toPublicSettings(clean),
+              providerHealth: getHealthSnapshot()
+            };
           }
           case 'settings.getPublic':
-            return { settings: settingsLib.toPublicSettings(await getSettings(true)) };
+            return {
+              settings: settingsLib.toPublicSettings(await getSettings(true)),
+              providerHealth: getHealthSnapshot()
+            };
+          case 'provider.getHealth':
+            return { providerHealth: getHealthSnapshot() };
+          case 'provider.redetect':
+            return redetectProviders({ timeoutMs: message.timeoutMs || 8000 });
+          case 'provider.applyProbeResults': {
+            const results = Array.isArray(message.results) ? message.results : [];
+            const cur = await getSettings(true);
+            if (message.replace !== false) {
+              for (const p of cur.providers || []) {
+                providerHealth.delete(p.id);
+              }
+            }
+            for (const r of results) {
+              if (!r || !r.id) continue;
+              setProviderHealth(r.id, {
+                status: r.ok ? 'ok' : 'failed',
+                error: r.ok ? '' : (r.error || '不可用'),
+                latencyMs: r.latencyMs || 0
+              });
+            }
+            let clean = cur;
+            if (message.activeProviderId && cur.activeProviderId !== message.activeProviderId) {
+              clean = await saveSettings({ ...cur, activeProviderId: message.activeProviderId });
+            }
+            await broadcastSettingsUpdated();
+            return {
+              settings: clean,
+              publicSettings: settingsLib.toPublicSettings(clean),
+              providerHealth: getHealthSnapshot()
+            };
+          }
+          case 'provider.markFailedAndFallback': {
+            const cur = await getSettings(true);
+            const failedId = message.failedProviderId || cur.activeProviderId;
+            setProviderHealth(failedId, { status: 'failed', error: message.error || '不可用' });
+            if (!cur.autoFallback) {
+              return { ok: false, exhausted: true, error: message.error || '服务不可用', providerHealth: getHealthSnapshot() };
+            }
+            const candidates = settingsLib.getFallbackOrder(cur, failedId).filter((p) => p.id !== failedId);
+            if (!candidates.length) {
+              await broadcastSettingsUpdated();
+              return { ok: false, exhausted: true, error: message.error || '没有更低优先级的备用服务', providerHealth: getHealthSnapshot() };
+            }
+            const next = candidates[0];
+            const switched = await switchActiveProvider(next.id);
+            return {
+              ok: true,
+              exhausted: false,
+              fallbackProvider: { id: next.id, name: next.name, type: next.type },
+              ...switched
+            };
+          }
           case 'translation.test': {
-            const result = await apiClient.testConnection(await getSettings(true));
-            return result;
+            const cur = await getSettings(true);
+            const target = message.provider
+              || (message.providerId ? settingsLib.getProviderById(cur, message.providerId) : settingsLib.getActiveProvider(cur));
+            try {
+              const result = await apiClient.testConnection(cur, {
+                providerId: message.providerId,
+                provider: message.provider,
+                timeoutMs: message.timeoutMs
+              });
+              if (target && target.id) {
+                setProviderHealth(target.id, { status: 'ok', error: '', latencyMs: result.latencyMs || 0 });
+              }
+              return { ...result, providerHealth: getHealthSnapshot() };
+            } catch (err) {
+              if (target && target.id) {
+                setProviderHealth(target.id, { status: 'failed', error: (err && err.message) || String(err) });
+              }
+              throw err;
+            }
           }
 
           case 'cache.getPageRecords':
@@ -89,7 +260,6 @@
             return { meta: await cacheStore.getPageMeta(message.pageKey) };
           case 'cache.clearPage': {
             const result = await cacheStore.clearPage(message.pageKey);
-            // 让该页的内容脚本同步清掉内存缓存。
             try {
               if (sender && sender.tab && sender.tab.id) {
                 contextMenus.sendToTab(sender.tab.id, { type: 'pageCacheCleared' });
@@ -115,12 +285,10 @@
           case 'ocr.translate':
             return ocrService.translateJob(message.jobId);
           case 'ocr.clear':
-            // OCR 窗口关闭/重载时触发：中止进行中的翻译请求并清掉任务数据。
             ocrService.cancelJob(message.jobId);
             await ocrService.clearPendingJob(message.jobId);
             return { ok: true };
           case 'ocr.resize': {
-            // 记住用户调整过的 OCR 弹窗尺寸，下次打开时恢复。
             await ocrService.saveWindowSize(message.width, message.height);
             return { ok: true };
           }
@@ -148,8 +316,6 @@
   }
 
   async function routeTabAction(message) {
-    // 焦点落在 DevTools / 扩展弹窗等特殊窗口时 currentWindow 可能查不到标签页，
-    // 退化为"最近聚焦窗口的活动标签页"；再不行对状态查询优雅降级。
     let tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     let tab = tabs && tabs[0];
     if (!tab || !tab.id || !/^https?:\/\//i.test(tab.url || '')) {
@@ -200,12 +366,12 @@
     return resp;
   }
 
+  function isUserAbort(err, signal) {
+    return !!(signal && signal.aborted) || !!(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
   /* ---------------- 流式翻译 Port ---------------- */
 
-  /**
-   * OCR 流式翻译 Port：弹窗连上后用 Port 收发。
-   * 模型输出增量（含思维链 reasoning）实时推回弹窗，结束推 done。
-   */
   function setupOcrStreamPorts() {
     chrome.runtime.onConnect.addListener((port) => {
       if (port.name !== 'ocr-translate') return;
@@ -218,23 +384,20 @@
 
       port.onMessage.addListener(async (message) => {
         if (!message || message.type !== 'translate' || !message.jobId) return;
-        if (jobId) return; // 一个 Port 只服务一个任务
+        if (jobId) return;
         if (settled) return;
         jobId = String(message.jobId);
         try {
           const result = await NS.ocrService.translateJob(jobId, {
-            // 正文增量：模型输出原文/译文的过程实时给弹窗
             onDelta: (delta) => {
               if (!delta) return;
               send({ type: 'delta', delta: String(delta) });
             },
-            // 思维链增量（reasoning_content）：模型"想"的时候也能看到
             onReasoning: (delta, totalChars) => {
               if (!delta) return;
               send({ type: 'reasoning', delta: String(delta), total: Number(totalChars) || 0 });
             }
           }, {
-            // 是否展示原文（false = 只输出译文，更快）
             showOriginal: message.showOriginal !== false
           });
           settled = true;
@@ -251,7 +414,6 @@
       });
 
       port.onDisconnect.addListener(() => {
-        // 弹窗关闭：取消进行中的任务（与 ocr.clear 等价，双保险）
         if (jobId) {
           NS.ocrService.cancelJob(jobId);
           jobId = null;
@@ -261,10 +423,7 @@
   }
 
   /**
-   * 自由翻译 Port（Popup 输入框）：粘贴任意文本或图片，流式翻译。
-   * - message.type === 'text'  -> 走单条文本流式翻译
-   * - message.type === 'image' -> 走流式 OCR 翻译（复用 ocrTranslateImage）
-   * 增量（正文 + 思维链）实时推回，结束推 done。AbortController 随 Port 生命周期。
+   * 自由翻译 Port（Popup 输入框）：粘贴任意文本或图片，流式翻译（支持高优先级失败自动顺延）。
    */
   function setupFreeTranslatePorts() {
     chrome.runtime.onConnect.addListener((port) => {
@@ -278,7 +437,7 @@
 
       port.onMessage.addListener(async (message) => {
         if (!message || !message.type) return;
-        if (settled || abortController) return; // 一个 Port 只服务一个任务
+        if (settled || abortController) return;
 
         const settings = await getSettings(true);
         abortController = new AbortController();
@@ -304,19 +463,55 @@
           } else {
             const text = String(message.text || '').trim();
             if (!text) throw new Error('缺少要翻译的文本');
-            const messages = [
-              { role: 'system', content: prompts.buildSingleSystemPrompt(settings, settings.targetLanguage) },
-              { role: 'user', content: prompts.buildSingleUserPrompt(text, settings.targetLanguage) }
-            ];
-            result = await apiClient.requestChatCompletion(settings, null, {
-              messages,
-              stream: true,
-              maxTokens: Math.max(1024, Math.min(8000, settings.maxTokens * 2)),
-              timeoutMs: settings.timeoutMs,
-              signal,
-              onDelta,
-              onReasoning
-            });
+            const candidates = settings.autoFallback
+              ? settingsLib.getFallbackOrder(settings, settings.activeProviderId)
+              : [settingsLib.getActiveProvider(settings)];
+            const errors = [];
+            let succeeded = false;
+
+            for (let i = 0; i < candidates.length; i += 1) {
+              if (signal.aborted) break;
+              const cand = candidates[i];
+              if (cand.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI && !(NS.builtinAI && NS.builtinAI.isAvailable())) {
+                const msg = 'Service Worker 环境不支持 BuiltinAI';
+                setProviderHealth(cand.id, { status: 'failed', error: msg });
+                errors.push(`${cand.name}: ${msg}`);
+                continue;
+              }
+              try {
+                if (cand.type === settingsLib.PROVIDER_TYPES.OPENAI) {
+                  result = await apiClient.translateSingle(settings, text, {
+                    provider: cand,
+                    stream: true,
+                    maxTokens: Math.max(1024, Math.min(8000, settings.maxTokens * 2)),
+                    timeoutMs: cand.timeoutMs || settings.timeoutMs,
+                    signal,
+                    onDelta,
+                    onReasoning
+                  });
+                } else {
+                  result = await apiClient.translateSingle(settings, text, {
+                    provider: cand,
+                    signal
+                  });
+                }
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                }
+                succeeded = true;
+                break;
+              } catch (err) {
+                if (isUserAbort(err, signal)) throw err;
+                const msg = (err && err.message) ? err.message : String(err);
+                setProviderHealth(cand.id, { status: 'failed', error: msg });
+                errors.push(`${cand.name}: ${msg}`);
+              }
+            }
+
+            if (!succeeded) {
+              throw new Error(errors.length > 1 ? `高优先级接口不可用，已顺延尝试但全部失败：\n${errors.join('\n')}` : (errors[0] || '翻译失败'));
+            }
           }
           settled = true;
           send({ type: 'done', ok: true, result: result.fullText || '' });
@@ -332,7 +527,6 @@
       });
 
       port.onDisconnect.addListener(() => {
-        // Popup 关闭等：中止进行中的请求（双保险，避免后台继续消耗）
         if (abortController) {
           try { abortController.abort(); } catch (e) { /* ignore */ }
           abortController = null;
@@ -364,16 +558,20 @@
         const items = Array.isArray(message.items) ? message.items.slice(0, 2000) : [];
         if (!items.length) {
           try { port.postMessage({ type: 'error', batchId, error: '翻译批次为空' }); } catch (e) { /* ignore */ }
+          currentBatch = null;
+          abortController = null;
           return;
         }
 
         let progressBuffer = '';
         let progressTimer = null;
         let lastPost = 0;
+        let sentPartial = false;
         const postProgress = () => {
           if (!progressBuffer) return;
           const delta = progressBuffer;
           progressBuffer = '';
+          sentPartial = true;
           try { port.postMessage({ type: 'progress', batchId, delta }); } catch (e) { /* ignore */ }
         };
         const onDelta = (delta) => {
@@ -390,7 +588,6 @@
             }, 30);
           }
         };
-        // 模型思维链（reasoning_content）：把增量文本转发给前端展示。
         let reasoningTotal = 0;
         let reasoningPending = '';
         let lastReasoningPost = 0;
@@ -408,22 +605,112 @@
 
         try {
           const settings = await getSettings(true);
-          const messages = [
-            { role: 'system', content: prompts.buildBatchSystemPrompt(settings, settings.targetLanguage) },
-            { role: 'user', content: prompts.buildBatchUserPrompt(items, settings.targetLanguage) }
-          ];
-          const result = await apiClient.requestChatCompletion(settings, null, {
-            messages,
-            onDelta,
-            onReasoning,
-            signal: abortController.signal,
-            timeoutMs: settings.timeoutMs
-          });
-          if (progressTimer) clearTimeout(progressTimer);
-          postProgress();
-          try {
-            port.postMessage({ type: 'done', batchId, fullText: result.fullText || '' });
-          } catch (e) { /* ignore */ }
+          const candidates = settings.autoFallback
+            ? settingsLib.getFallbackOrder(settings, settings.activeProviderId)
+            : [settingsLib.getActiveProvider(settings)];
+
+          const errors = [];
+          let finished = false;
+
+          for (let i = 0; i < candidates.length; i += 1) {
+            if (abortController.signal.aborted) {
+              const abortErr = new Error('任务已取消');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            const cand = candidates[i];
+            progressBuffer = '';
+            if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+            sentPartial = false;
+
+            if (cand.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI && !(NS.builtinAI && NS.builtinAI.isAvailable())) {
+              if (message.clientHasBuiltinAI) {
+                await switchActiveProvider(cand.id);
+                try { port.postMessage({ type: 'delegateBuiltinAI', batchId, providerId: cand.id }); } catch (e) { /* ignore */ }
+                finished = true;
+                break;
+              }
+              const msg = '当前环境不支持 BuiltinAI';
+              setProviderHealth(cand.id, { status: 'failed', error: msg });
+              errors.push(`${cand.name}: ${msg}`);
+              continue;
+            }
+
+            try {
+              if (cand.type === settingsLib.PROVIDER_TYPES.OPENAI) {
+                const result = await apiClient.translateBatch(settings, items, {
+                  provider: cand,
+                  onDelta,
+                  onReasoning,
+                  signal: abortController.signal,
+                  timeoutMs: cand.timeoutMs || settings.timeoutMs
+                });
+                if (progressTimer) clearTimeout(progressTimer);
+                postProgress();
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                  try { port.postMessage({ type: 'providerSwitched', batchId, providerId: cand.id, providerName: cand.name }); } catch (e) { /* ignore */ }
+                }
+                try {
+                  port.postMessage({ type: 'done', batchId, fullText: result.fullText || '' });
+                } catch (e) { /* ignore */ }
+              } else {
+                const result = await apiClient.translateBatch(settings, items, {
+                  provider: cand,
+                  signal: abortController.signal,
+                  onEntries: (entries) => {
+                    if (entries && entries.length) {
+                      sentPartial = true;
+                      try { port.postMessage({ type: 'entries', batchId, entries }); } catch (e) { /* ignore */ }
+                    }
+                  }
+                });
+                if (progressTimer) clearTimeout(progressTimer);
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                  try { port.postMessage({ type: 'providerSwitched', batchId, providerId: cand.id, providerName: cand.name }); } catch (e) { /* ignore */ }
+                }
+                const fallbackEntries = [];
+                if (result && result.entries) {
+                  for (const [id, text] of result.entries) fallbackEntries.push({ id, text });
+                }
+                try {
+                  port.postMessage({
+                    type: 'done',
+                    batchId,
+                    fullText: '',
+                    structured: true,
+                    entries: fallbackEntries,
+                    missing: (result && result.missing) || []
+                  });
+                } catch (e) { /* ignore */ }
+              }
+              finished = true;
+              break;
+            } catch (err) {
+              if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+              progressBuffer = '';
+              if (isUserAbort(err, abortController.signal)) {
+                throw err;
+              }
+              const msg = (err && err.message) ? err.message : String(err);
+              setProviderHealth(cand.id, { status: 'failed', error: msg });
+              errors.push(`${cand.name}: ${msg}`);
+              if (sentPartial) {
+                try { port.postMessage({ type: 'resetBatch', batchId }); } catch (e) { /* ignore */ }
+              }
+            }
+          }
+
+          if (!finished) {
+            throw new Error(
+              errors.length > 1
+                ? `高优先级接口不可用，已顺延尝试但全部失败：\n${errors.join('\n')}`
+                : (errors[0] || '翻译失败')
+            );
+          }
         } catch (err) {
           if (progressTimer) clearTimeout(progressTimer);
           try {
@@ -431,7 +718,7 @@
               type: 'error',
               batchId,
               error: (err && err.message) ? err.message : String(err),
-              code: (err && err.code) || 'API_ERROR',
+              code: (err && err.code) || (isUserAbort(err, abortController.signal) ? 'ABORT_ERR' : 'API_ERROR'),
               status: (err && err.status) || 0
             });
           } catch (e) { /* ignore */ }
@@ -449,5 +736,14 @@
     });
   }
 
-  NS.messageRouter = { handleMessage, setupStreamPorts, setupOcrStreamPorts, setupFreeTranslatePorts, getSettings };
+  NS.messageRouter = {
+    handleMessage,
+    setupStreamPorts,
+    setupOcrStreamPorts,
+    setupFreeTranslatePorts,
+    getSettings,
+    redetectProviders,
+    getHealthSnapshot,
+    switchActiveProvider
+  };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

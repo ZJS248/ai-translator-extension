@@ -83,11 +83,16 @@
 
         case 'settingsUpdated':
           reply(boot.then(async () => {
+            const prev = controller.publicSettings || {};
             const resp = await controller._send({ type: 'settings.getPublic' });
-            controller.publicSettings = NS.settings.sanitize(resp && resp.settings ? resp.settings : {});
+            const next = NS.settings.sanitizePublic(resp && resp.settings ? resp.settings : {});
+            if (prev.activeProviderId !== next.activeProviderId || prev.targetLanguage !== next.targetLanguage) {
+              if (controller.memoryCache) controller.memoryCache.clear();
+            }
+            controller.publicSettings = next;
             logger.setDebug(controller.publicSettings.debug);
             controller.viewMode = controller.publicSettings.defaultView === 'original' ? 'original' : 'translated';
-            if (controller.queue) controller.queue.concurrency = controller.publicSettings.maxConcurrency;
+            if (controller.queue) controller.queue.concurrency = controller._effectiveConcurrency();
             controller.setViewMode(controller.viewMode);
             return { ok: true };
           }));

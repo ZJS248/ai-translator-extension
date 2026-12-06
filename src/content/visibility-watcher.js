@@ -15,7 +15,8 @@
       this.onVisible = options.onVisible || (() => {});
       this.intervalMs = Number(options.intervalMs) || 1200;
       this.chunkSize = Number(options.chunkSize) || 220;
-      this._candidates = new Set();
+      // 使用 Map(key -> entry) 按 record 主键索引，保证 remove(entry) / remove({ record }) 真正删除条目。
+      this._candidates = new Map();
       this._timer = null;
       this._running = false;
       this._checking = false;
@@ -23,6 +24,11 @@
 
     get size() {
       return this._candidates.size;
+    }
+
+    _keyFor(entryOrRecord) {
+      if (!entryOrRecord) return null;
+      return entryOrRecord.record || entryOrRecord;
     }
 
     start() {
@@ -42,11 +48,17 @@
 
     add(entry) {
       if (!entry || !entry.element) return;
-      this._candidates.add(entry);
+      const key = this._keyFor(entry);
+      if (key) this._candidates.set(key, entry);
     }
 
-    remove(entry) {
-      this._candidates.delete(entry);
+    remove(entryOrRecord) {
+      const key = this._keyFor(entryOrRecord);
+      if (key) this._candidates.delete(key);
+    }
+
+    removeByRecord(record) {
+      if (record) this._candidates.delete(record);
     }
 
     clear() {
@@ -81,7 +93,7 @@
     }
 
     _checkSlice(startIndex) {
-      const candidates = Array.from(this._candidates);
+      const candidates = Array.from(this._candidates.entries());
       if (startIndex >= candidates.length) {
         this._checking = false;
         return;
@@ -89,13 +101,9 @@
       const deadline = typeof performance !== 'undefined' && performance.now ? performance.now() + 10 : Date.now() + 10;
       const end = Math.min(candidates.length, startIndex + this.chunkSize);
       for (let i = startIndex; i < end; i += 1) {
-        const entry = candidates[i];
-        if (!entry || !entry.element) {
-          this._candidates.delete(entry);
-          continue;
-        }
-        if (!entry.element.isConnected) {
-          this._candidates.delete(entry);
+        const [key, entry] = candidates[i];
+        if (!entry || !entry.element || !entry.element.isConnected) {
+          this._candidates.delete(key);
           continue;
         }
         let visible = false;
@@ -105,7 +113,7 @@
           visible = false;
         }
         if (visible) {
-          this._candidates.delete(entry);
+          this._candidates.delete(key);
           try { this.onVisible(entry); } catch (e) { if (NS.logger) NS.logger.error('visibility onVisible error', e); }
         }
         if (typeof performance !== 'undefined' && performance.now ? performance.now() > deadline : Date.now() > deadline) {

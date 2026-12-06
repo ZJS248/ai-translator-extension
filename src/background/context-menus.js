@@ -6,16 +6,18 @@
   const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
   const logger = NS.logger;
 
-  const MENU_PARENT = 'ai-page-translator';
   const CONTENT_FILES = [
     'src/utils/hash.js',
     'src/utils/logger.js',
     'src/utils/dom-utils.js',
     'src/storage/defaults.js',
+    'src/translation/lang-codes.js',
+    'src/translation/builtin-ai.js',
     'src/translation/prompts.js',
     'src/translation/output-parser.js',
     'src/translation/priority-queue.js',
     'src/translation/task-queue.js',
+    'src/content/site-rules.js',
     'src/content/page-scanner.js',
     'src/content/mutation-watcher.js',
     'src/content/visibility-watcher.js',
@@ -37,46 +39,39 @@
     } catch (e) { /* ignore */ }
   }
 
-  function createMenus() {
-    // boot / onInstalled / onStartup 可能并发触发，整个 SW 生命周期只创建一次。
-    if (menuCreatePromise) return menuCreatePromise;
+  function createMenus(force) {
+    // boot / onInstalled / onStartup 可能并发触发；force=true（如 onInstalled）时强制重建。
+    if (menuCreatePromise && !force) return menuCreatePromise;
     menuCreatePromise = new Promise((resolve) => {
       try {
         chrome.contextMenus.removeAll(() => {
-          createOne({
-            id: MENU_PARENT,
-            title: 'AI 网页翻译',
-            contexts: ['page', 'selection', 'image', 'video']
-          });
-          createOne({
-            id: 'translate-page',
-            parentId: MENU_PARENT,
-            title: '翻译当前网页',
-            contexts: ['page']
-          });
+          void chrome.runtime.lastError;
+          // 单匹配场景（选中文本/图片/视频）直接出现在一级菜单，不嵌套父级菜单；
+          // 多匹配场景（普通网页右键）由浏览器自动归入二级，避免出现三级菜单。
           createOne({
             id: 'translate-selection',
-            parentId: MENU_PARENT,
-            title: '翻译选中文本',
+            title: '翻译 "%s"',
             contexts: ['selection']
           });
           createOne({
-            id: 'toggle-original',
-            parentId: MENU_PARENT,
-            title: '显示原文 / 恢复译文',
-            contexts: ['page']
-          });
-          createOne({
             id: 'translate-image',
-            parentId: MENU_PARENT,
             title: '翻译图片中的文字',
             contexts: ['image']
           });
           createOne({
             id: 'translate-video',
-            parentId: MENU_PARENT,
             title: '翻译视频画面文字',
             contexts: ['video']
+          });
+          createOne({
+            id: 'translate-page',
+            title: '翻译当前网页',
+            contexts: ['page']
+          });
+          createOne({
+            id: 'toggle-original',
+            title: '显示原文 / 恢复译文',
+            contexts: ['page']
           });
           resolve();
         });
@@ -162,15 +157,26 @@
       return;
     }
 
+    const sendWithRetry = async (msg) => {
+      const resp = await sendToTab(tab.id, msg);
+      if (resp && resp.__error) {
+        const retriedReady = await ensureContentScript(tab.id);
+        if (retriedReady) {
+          return sendToTab(tab.id, msg);
+        }
+      }
+      return resp;
+    };
+
     switch (menuId) {
       case 'translate-page':
-        await sendToTab(tab.id, { type: 'translatePage' });
+        await sendWithRetry({ type: 'translatePage' });
         break;
       case 'translate-selection':
-        await sendToTab(tab.id, { type: 'translateSelection', text: (info.selectionText || '').slice(0, 50000) });
+        await sendWithRetry({ type: 'translateSelection', text: (info.selectionText || '').slice(0, 50000) });
         break;
       case 'toggle-original':
-        await sendToTab(tab.id, { type: 'toggleView' });
+        await sendWithRetry({ type: 'toggleView' });
         break;
       default:
         break;
@@ -182,6 +188,8 @@
     try {
       chrome.contextMenus.update('toggle-original', {
         title: mode === 'original' ? '恢复译文' : '查看原文'
+      }, () => {
+        void chrome.runtime.lastError;
       });
     } catch (e) { /* menu may not exist yet */ }
   }

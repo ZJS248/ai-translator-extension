@@ -1,7 +1,10 @@
 (function () {
   'use strict';
+  const NS = window.AITranslatorExt || {};
   const $ = (id) => document.getElementById(id);
   let timer = null;
+  let lastSettings = null;
+  let providerSelectBusy = false;
 
   function send(message) {
     return new Promise((resolve, reject) => {
@@ -26,8 +29,33 @@
     error: 'Error'
   };
 
+  function renderProviderSelect(settings) {
+    const sel = $('providerSelect');
+    if (!sel || !settings || !Array.isArray(settings.providersSummary)) return;
+    if (document.activeElement === sel || providerSelectBusy) return;
+    const key = settings.providersSummary.map((p, idx) => `${p.priority || (idx + 1)}:${p.id}:${p.name}:${p.model}`).join('|');
+    if (sel.dataset.key !== key) {
+      sel.dataset.key = key;
+      sel.replaceChildren();
+      settings.providersSummary.forEach((p, idx) => {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        const rank = `#${p.priority || (idx + 1)} `;
+        opt.textContent = p.type === 'openai'
+          ? `${rank}${p.badge} · ${p.name}${p.model ? ' (' + p.model + ')' : ''}`
+          : `${rank}${p.badge}`;
+        sel.appendChild(opt);
+      });
+    }
+    if (settings.activeProviderId) sel.value = settings.activeProviderId;
+  }
+
   function render(state) {
     if (!state) return;
+    if (state.settings) {
+      lastSettings = state.settings;
+      renderProviderSelect(state.settings);
+    }
     if (state.unsupported) {
       $('unsupported').classList.remove('hidden');
       setActionsDisabled(true);
@@ -38,11 +66,18 @@
     $('pageUrl').textContent = state.pageUrl || '';
     $('detected').textContent = String(state.detected || 0);
     $('translated').textContent = String(state.translated || 0);
-    $('pending').textContent = String(state.pending || 0);
+    // "待翻译"= 已检测但尚未翻译的节点数（含视口外懒翻译、隐藏、失败未重试的），
+    // 由 background 计算（state.remaining），避免和徽标状态不一致。
+    $('pending').textContent = String(state.remaining !== undefined ? state.remaining : Math.max(0, (state.detected || 0) - (state.translated || 0) - (state.failed || 0)));
     $('failed').textContent = String(state.failed || 0);
     $('hidden').textContent = String(state.hidden || 0);
     $('cacheHits').textContent = state.cacheHits ? `缓存命中 ${state.cacheHits}` : '';
-    $('model').textContent = state.settings && state.settings.model ? state.settings.model : '';
+    const modelText = state.settings
+      ? (state.settings.activeProviderType === 'openai'
+        ? `${state.settings.activeProviderName || 'OpenAI'} · ${state.settings.model || ''}`
+        : (state.settings.activeProviderBadge || state.settings.model || ''))
+      : '';
+    $('model').textContent = modelText;
     const badge = $('statusBadge');
     badge.textContent = STATUS_TEXT[state.status] || state.status;
     badge.className = 'badge ' + (state.status || 'idle');
@@ -85,6 +120,12 @@
   async function refresh() {
     try {
       const state = await send({ type: 'popup.getState' });
+      if (state && state.unsupported) {
+        try {
+          const pub = await send({ type: 'settings.getPublic' });
+          if (pub && pub.settings) state.settings = pub.settings;
+        } catch (e) { /* ignore */ }
+      }
       render(state);
     } catch (err) {
       $('lastError').textContent = err.message;
@@ -93,6 +134,99 @@
     if (!$('queuePanel').classList.contains('hidden')) {
       await refreshQueueDetail();
     }
+  }
+
+  const providerSelect = $('providerSelect');
+  if (providerSelect) {
+    providerSelect.addEventListener('change', async () => {
+      const providerId = providerSelect.value;
+      providerSelectBusy = true;
+      try {
+        const resp = await send({ type: 'settings.setActiveProvider', providerId });
+        if (resp && resp.publicSettings) {
+          lastSettings = resp.publicSettings;
+        }
+      } catch (err) {
+        $('lastError').textContent = err.message;
+        $('lastError').classList.remove('hidden');
+      } finally {
+        providerSelectBusy = false;
+        refresh();
+      }
+    });
+  }
+
+  function setRedetectStatus(text, cls) {
+    const box = $('redetectStatus');
+    if (!box) return;
+    if (!text) {
+      box.classList.add('hidden');
+      box.textContent = '';
+      return;
+    }
+    box.textContent = text;
+    box.className = 'redetect-status ' + (cls || 'busy');
+    box.classList.remove('hidden');
+  }
+
+  const redetectBtn = $('redetectBtn');
+  if (redetectBtn) {
+    redetectBtn.addEventListener('click', async () => {
+      redetectBtn.disabled = true;
+      providerSelectBusy = true;
+      try {
+        setRedetectStatus('正在从最高优先级（#1）依次检测…', 'busy');
+        const pubResp = await send({ type: 'settings.getPublic' });
+        const pub = (pubResp && pubResp.settings) || lastSettings || {};
+        const list = Array.isArray(pub.providersSummary) ? pub.providersSummary : [];
+        const results = [];
+        let winner = null;
+        for (let i = 0; i < list.length; i += 1) {
+          const p = list[i];
+          setRedetectStatus(`检测 #${i + 1} ${p.name}…`, 'busy');
+          if (p.type === 'builtin-ai' && NS.builtinAI && NS.builtinAI.isAvailable()) {
+            try {
+              const r = await NS.builtinAI.testConnection(pub.targetLanguage || '简体中文');
+              results.push({ id: p.id, name: p.name, ok: true, latencyMs: r.latencyMs || 0 });
+              winner = { ...p, latencyMs: r.latencyMs || 0 };
+              break;
+            } catch (err) {
+              results.push({ id: p.id, name: p.name, ok: false, error: err.message });
+            }
+          } else {
+            try {
+              const r = await send({ type: 'translation.test', providerId: p.id, timeoutMs: 8000 });
+              results.push({ id: p.id, name: p.name, ok: true, latencyMs: r.latencyMs || 0 });
+              winner = { ...p, latencyMs: r.latencyMs || 0 };
+              break;
+            } catch (err) {
+              results.push({ id: p.id, name: p.name, ok: false, error: err.message });
+            }
+          }
+        }
+        const applied = await send({
+          type: 'provider.applyProbeResults',
+          replace: true,
+          results,
+          activeProviderId: winner ? winner.id : pub.activeProviderId
+        });
+        if (applied && applied.publicSettings) {
+          lastSettings = applied.publicSettings;
+        }
+        if (winner) {
+          const rank = list.findIndex((x) => x.id === winner.id) + 1;
+          setRedetectStatus(`已切换到最高可用服务：#${rank} ${winner.name}（${winner.latencyMs}ms）`, 'ok');
+        } else {
+          setRedetectStatus('所有翻译服务均不可用，请检查配置或网络。', 'err');
+        }
+      } catch (err) {
+        setRedetectStatus('重新检测失败：' + err.message, 'err');
+      } finally {
+        providerSelectBusy = false;
+        redetectBtn.disabled = false;
+        refresh();
+      }
+    });
   }
 
   /* ---------------- 队列明细（二级页面） ---------------- */
@@ -317,6 +451,26 @@
     freeBusy = true;
     $('freeTranslate').disabled = true;
     freeResetOutput();
+
+    if (!hasImage
+      && lastSettings
+      && lastSettings.activeProviderType === 'builtin-ai'
+      && NS.builtinAI
+      && NS.builtinAI.isAvailable()) {
+      try {
+        freeSetMode('✍️ BuiltinAI 翻译中…');
+        const out = await NS.builtinAI.translateText(text, lastSettings.targetLanguage || '简体中文');
+        free.resultOrig.classList.add('hidden');
+        free.resultTransText.textContent = out || '(空译文)';
+        free.result.classList.remove('hidden');
+      } catch (err) {
+        freeSetError('翻译失败：' + (err && err.message ? err.message : String(err)));
+      } finally {
+        freeBusy = false;
+        $('freeTranslate').disabled = false;
+      }
+      return;
+    }
 
     const port = chrome.runtime.connect({ name: 'free-translate' });
     freePort = port;

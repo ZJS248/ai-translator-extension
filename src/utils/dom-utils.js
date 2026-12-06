@@ -10,12 +10,17 @@
   const EXCLUDED_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEXTAREA', 'INPUT', 'SELECT', 'OPTION',
     'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'HEAD', 'TITLE', 'META',
-    'LINK', 'TEMPLATE', 'CANVAS', 'VIDEO', 'AUDIO'
+    'LINK', 'TEMPLATE', 'CANVAS', 'VIDEO', 'AUDIO', 'KBD', 'SAMP', 'VAR'
   ]);
 
   const URL_RE = /^(https?:\/\/|www\.|ftp:\/\/|data:image\/|mailto:|tel:)/i;
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   const NUMBER_RE = /^[-+.,\s\d%$€£¥₩₽₺₴₦₫฿]*\d[-+.,\s\d%$€£¥₩₽₺₴₦₫฿]*$/;
+  const HANDLE_OR_TAG_RE = /^(?:@[\w.-]{1,64}|#[\w-]{1,32})$/;
+  const DURATION_RE = /^\d{1,2}:\d{2}(?::\d{2})?$/;
+  const COMPACT_METRIC_RE = /^[+-]?[\d,.]+\s*(?:[KMBTkmbt]|万|亿)?\+?$/;
+  const UNIT_VALUE_RE = /^\d+(?:\.\d+)?\s*(?:px|em|rem|ms|fps|Hz|kHz|KB|MB|GB|TB|p\d*)$/i;
+  const VERSION_RE = /^v?\d+(?:\.\d+){1,3}(?:-[\w.]+)?$/i;
   const TECHNICAL_RE = /^(?:[a-zA-Z][\w-]*[-_][\w-]{3,}|[#.][\w-]+|(?:class|id|css|var|const|let|function|href|src|alt|aria|data)[\w-]*\s*[:=]\s*[\w.()-]+)$/i;
   const HASH_RE = /^[a-fA-F0-9]{12,}$/;
 
@@ -56,7 +61,7 @@
     }
   }
 
-  function shouldExcludeElement(el, settings) {
+  function shouldExcludeElement(el, settings, siteRule) {
     if (!el) return true;
     const tag = el.tagName;
     if (!tag) return false;
@@ -65,18 +70,34 @@
     // 纯文本文档中的 <pre> 是整页正文，始终参与翻译；
     // 普通 HTML 页面里仍按设置决定是否跳过（避免误翻代码块）。
     if (tag === 'PRE' && !(settings && settings.translatePre) && !isPlainTextDocument()) return true;
-    if (el.hasAttribute && (el.hasAttribute('translate') && el.getAttribute('translate') === 'no')) return true;
+    if (el.hasAttribute) {
+      if (el.hasAttribute('data-ai-translator-overlay')) return true;
+      if (el.getAttribute('translate') === 'no') return true;
+      if (el.getAttribute('aria-hidden') === 'true') return true;
+    }
     if (el.className && typeof el.className === 'string') {
       const cls = el.className;
-      if (/(^|\s)(notranslate|no-translate|is-punctuation)(\s|$)/i.test(cls)) return true;
+      if (/(^|\s)(notranslate|no-translate|is-punctuation|MathJax|MathJax_Display|katex)(\s|$)/i.test(cls)) return true;
+    }
+    if (siteRule && siteRule.ignoreSelector && typeof el.matches === 'function') {
+      try {
+        if (el.matches(siteRule.ignoreSelector)) return true;
+      } catch (e) { /* ignore invalid selector */ }
     }
     return false;
   }
 
-  function findExcludedAncestor(node, settings) {
-    let el = node.parentElement;
+  function findExcludedAncestor(node, settings, siteRule) {
+    let el = node && node.nodeType === 1 ? node : (node ? node.parentElement : null);
+    if (!el) return null;
+    if (siteRule && siteRule.ignoreSelector && typeof el.closest === 'function') {
+      try {
+        const hit = el.closest(siteRule.ignoreSelector);
+        if (hit) return hit;
+      } catch (e) { /* ignore */ }
+    }
     while (el) {
-      if (shouldExcludeElement(el, settings) || isEditableElement(el)) return el;
+      if (shouldExcludeElement(el, settings, null) || isEditableElement(el)) return el;
       el = el.parentElement;
     }
     return null;
@@ -133,13 +154,12 @@
     if (!t) return false;
     if (t.length <= 1) return hasCjk(t); // 单个汉字有意义；单字母/符号跳过
     if (URL_RE.test(t) || EMAIL_RE.test(t)) return false;
-    if (NUMBER_RE.test(t)) return false;
+    if (NUMBER_RE.test(t) || DURATION_RE.test(t) || COMPACT_METRIC_RE.test(t) || UNIT_VALUE_RE.test(t) || VERSION_RE.test(t)) return false;
+    if (HANDLE_OR_TAG_RE.test(t)) return false;
     if (HASH_RE.test(t) && !/[^\x00-\x7f]/.test(t)) return false;
     if (TECHNICAL_RE.test(t) && !hasCjk(t) && t.length <= 24) return false;
     if (t.length <= 3 && !hasCjk(t) && !hasNaturalLetter(t)) return false;
-    if (!/[A-Za-z\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0370-\u03ff]/.test(t)) return false;
-    // "..." "---" "|" 等纯符号
-    if (!/[A-Za-z\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0370-\u03ff\u0600-\u06ff]/.test(t)) return false;
+    if (!/[A-Za-z\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af\u0400-\u04ff\u0370-\u03ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]/.test(t)) return false;
     return true;
   }
 
@@ -154,8 +174,8 @@
     const t = String(text || '');
     if (!t.trim()) return false;
     // 只对"目标是简繁中文"启用该过滤；其它目标语言一律照常翻译。
-    const tl = String(targetLanguage || '');
-    if (!/chinese|中文|汉语|华语|简体|繁體|繁体/i.test(tl)) return true;
+    const tl = String(targetLanguage || '').trim();
+    if (!/chinese|中文|汉语|华语|简体|繁體|繁体|^zh(?:-|$)/i.test(tl)) return true;
     // 去掉 URL / 邮箱后再找连续外文单词，避免链接干扰判断。
     const cleaned = t.replace(/https?:\/\/\S+/g, ' ').replace(/\b[\w.+-]+@[\w.-]+\b/g, ' ');
     if (/[A-Za-z\u00c0-\u024f]{4,}/.test(cleaned)) return true; // 含像样的外文词，仍值得翻译

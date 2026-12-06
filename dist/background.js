@@ -125,38 +125,63 @@
 
 /* ===== src/storage/defaults.js ===== */
 /**
- * 设置默认值与清洗逻辑。该文件被内容脚本、Service Worker、选项页共享。
- * 注意：apiKey 只在 background 使用，内容脚本通过 getPublicSettings 拿到的副本不含 apiKey。
+ * 设置默认值与清洗逻辑（支持多翻译服务配置 + 3 个内置服务：BuiltinAI / Google / Microsoft）。
+ * 该文件被内容脚本、Service Worker、选项页、弹窗共享。
+ * 注意：apiKey / baseUrl 只在 background 与选项页使用，内容脚本通过 toPublicSettings 拿到的副本绝不含 apiKey 与 baseUrl。
  */
 (function (root) {
   'use strict';
   const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
 
-  const DEFAULT_SETTINGS = Object.freeze({
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    apiKey: '',
-    model: 'qwen3.5:9b',
-    visionModel: '',
-    temperature: 0.3,
-    maxTokens: 4096,
-    thinkingEnabled: false,
-    // auto | reasoning_effort | enable_thinking | thinking | none
-    thinkingParam: 'auto',
-    systemPrompt: '',
-    targetLanguage: '简体中文',
-    timeoutMs: 120000,
-    maxConcurrency: 2,
-    maxTextLength: 6000,
-    batchSize: 40,
-    streaming: true,
-    autoTranslateNew: false,
-    autoTranslateDynamic: true,
-    defaultView: 'translated',
-    translateCode: false,
-    translatePre: false,
-    cacheEnabled: true,
-    debug: false
+  const PROVIDER_TYPES = Object.freeze({
+    OPENAI: 'openai',
+    BUILTIN_AI: 'builtin-ai',
+    GOOGLE: 'google',
+    MICROSOFT: 'microsoft'
   });
+
+  const VALID_PROVIDER_TYPES = new Set([
+    PROVIDER_TYPES.OPENAI,
+    PROVIDER_TYPES.BUILTIN_AI,
+    PROVIDER_TYPES.GOOGLE,
+    PROVIDER_TYPES.MICROSOFT
+  ]);
+
+  const VALID_THINKING_PARAMS = new Set([
+    'auto', 'reasoning_effort', 'enable_thinking', 'thinking', 'chat_template_kwargs', 'none'
+  ]);
+
+  const BUILTIN_PROVIDERS = Object.freeze([
+    Object.freeze({
+      id: 'builtin-ai',
+      name: 'BuiltinAI',
+      type: PROVIDER_TYPES.BUILTIN_AI,
+      builtin: true,
+      badge: '内置 · BuiltinAI',
+      timeoutMs: 30000
+    }),
+    Object.freeze({
+      id: 'google',
+      name: 'Google',
+      type: PROVIDER_TYPES.GOOGLE,
+      builtin: true,
+      badge: '网络 · Google',
+      baseUrl: 'https://translate.googleapis.com/translate_a/single',
+      timeoutMs: 30000
+    }),
+    Object.freeze({
+      id: 'microsoft',
+      name: 'Microsoft',
+      type: PROVIDER_TYPES.MICROSOFT,
+      builtin: true,
+      badge: '网络 · Microsoft',
+      baseUrl: 'https://edge.microsoft.com/translate/translatetext',
+      timeoutMs: 30000
+    })
+  ]);
+
+  const DEFAULT_BASE_URL = 'http://127.0.0.1:11434/v1';
+  const DEFAULT_MODEL = 'qwen3.5:9b';
 
   const LIMITS = {
     temperature: { min: 0, max: 2 },
@@ -180,9 +205,9 @@
     return typeof value === 'boolean' ? value : fallback;
   }
 
-  function normalizeBaseUrl(url) {
+  function normalizeBaseUrl(url, fallback) {
     let v = String(url || '').trim();
-    if (!v) return DEFAULT_SETTINGS.baseUrl;
+    if (!v) return fallback !== undefined ? fallback : DEFAULT_BASE_URL;
     if (!/^https?:\/\//i.test(v)) {
       if (v.startsWith('localhost') || /^\d{1,3}(\.\d{1,3}){3}/.test(v)) v = 'http://' + v;
       else v = 'https://' + v;
@@ -191,28 +216,240 @@
     return v;
   }
 
+  function createDefaultOpenAIProvider(overrides) {
+    overrides = overrides || {};
+    const id = str(overrides.id, 'openai-default').trim() || 'openai-default';
+    return {
+      id,
+      name: str(overrides.name, '默认 OpenAI 接口').trim() || '默认 OpenAI 接口',
+      type: PROVIDER_TYPES.OPENAI,
+      builtin: false,
+      badge: '网络 · OpenAI',
+      baseUrl: normalizeBaseUrl(overrides.baseUrl, DEFAULT_BASE_URL),
+      apiKey: str(overrides.apiKey, '').trim(),
+      model: str(overrides.model, DEFAULT_MODEL).trim() || DEFAULT_MODEL,
+      visionModel: str(overrides.visionModel, '').trim(),
+      temperature: clamp(Number(overrides.temperature), LIMITS.temperature.min, LIMITS.temperature.max, 0.3),
+      maxTokens: Math.round(clamp(Number(overrides.maxTokens), LIMITS.maxTokens.min, LIMITS.maxTokens.max, 4096)),
+      thinkingEnabled: bool(overrides.thinkingEnabled, false),
+      thinkingParam: VALID_THINKING_PARAMS.has(overrides.thinkingParam) ? overrides.thinkingParam : 'auto',
+      streaming: bool(overrides.streaming, true),
+      systemPrompt: str(overrides.systemPrompt, ''),
+      timeoutMs: Math.round(clamp(Number(overrides.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, 120000))
+    };
+  }
+
+  function sanitizeProvider(raw, index) {
+    raw = raw || {};
+    const builtinDef = BUILTIN_PROVIDERS.find((b) => b.id === raw.id);
+    const type = builtinDef
+      ? builtinDef.type
+      : (VALID_PROVIDER_TYPES.has(raw.type) ? raw.type : PROVIDER_TYPES.OPENAI);
+
+    if (type === PROVIDER_TYPES.BUILTIN_AI) {
+      return {
+        id: 'builtin-ai',
+        name: 'BuiltinAI',
+        type: PROVIDER_TYPES.BUILTIN_AI,
+        builtin: true,
+        badge: '内置 · BuiltinAI',
+        timeoutMs: Math.round(clamp(Number(raw.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, 30000))
+      };
+    }
+
+    if (type === PROVIDER_TYPES.GOOGLE) {
+      return {
+        id: 'google',
+        name: 'Google',
+        type: PROVIDER_TYPES.GOOGLE,
+        builtin: true,
+        badge: '网络 · Google',
+        baseUrl: normalizeBaseUrl(raw.baseUrl, 'https://translate.googleapis.com/translate_a/single'),
+        apiKey: str(raw.apiKey, '').trim(),
+        timeoutMs: Math.round(clamp(Number(raw.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, 30000))
+      };
+    }
+
+    if (type === PROVIDER_TYPES.MICROSOFT) {
+      return {
+        id: 'microsoft',
+        name: 'Microsoft',
+        type: PROVIDER_TYPES.MICROSOFT,
+        builtin: true,
+        badge: '网络 · Microsoft',
+        baseUrl: normalizeBaseUrl(raw.baseUrl, 'https://edge.microsoft.com/translate/translatetext'),
+        timeoutMs: Math.round(clamp(Number(raw.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, 30000))
+      };
+    }
+
+    const fallbackId = index === 0 ? 'openai-default' : `openai-${index || 1}`;
+    const id = str(raw.id, fallbackId).trim() || fallbackId;
+    return createDefaultOpenAIProvider({
+      ...raw,
+      id,
+      name: str(raw.name, id === 'openai-default' ? '默认 OpenAI 接口' : (raw.model || 'OpenAI 接口')).trim() || 'OpenAI 接口'
+    });
+  }
+
+  function sanitizeProvidersList(raw) {
+    const out = [];
+    const seen = new Set();
+
+    if (Array.isArray(raw.providers) && raw.providers.length) {
+      for (let i = 0; i < raw.providers.length; i += 1) {
+        const clean = sanitizeProvider(raw.providers[i], i);
+        if (seen.has(clean.id)) continue;
+        seen.add(clean.id);
+        out.push(clean);
+      }
+    } else {
+      // 旧版单接口配置自动迁移为默认 OpenAI 接口 + 3 个内置服务
+      const migrated = createDefaultOpenAIProvider({
+        id: 'openai-default',
+        name: '默认 OpenAI 接口',
+        baseUrl: raw.baseUrl,
+        apiKey: raw.apiKey,
+        model: raw.model,
+        visionModel: raw.visionModel,
+        temperature: raw.temperature,
+        maxTokens: raw.maxTokens,
+        thinkingEnabled: raw.thinkingEnabled,
+        thinkingParam: raw.thinkingParam,
+        streaming: raw.streaming,
+        systemPrompt: raw.systemPrompt,
+        timeoutMs: raw.timeoutMs
+      });
+      seen.add(migrated.id);
+      out.push(migrated);
+    }
+
+    // 确保 3 个内置服务始终存在
+    for (const b of BUILTIN_PROVIDERS) {
+      if (!seen.has(b.id)) {
+        seen.add(b.id);
+        out.push(sanitizeProvider(b, out.length));
+      }
+    }
+    return out;
+  }
+
+  function providerLabel(provider) {
+    if (!provider) return '';
+    if (provider.type === PROVIDER_TYPES.BUILTIN_AI) return '内置 · BuiltinAI';
+    if (provider.type === PROVIDER_TYPES.GOOGLE) return '网络 · Google';
+    if (provider.type === PROVIDER_TYPES.MICROSOFT) return '网络 · Microsoft';
+    return '网络 · OpenAI';
+  }
+
+  const DEFAULT_PROVIDERS = Object.freeze([
+    createDefaultOpenAIProvider(),
+    ...BUILTIN_PROVIDERS.map((b) => sanitizeProvider(b, 0))
+  ]);
+
+  const DEFAULT_SETTINGS = Object.freeze({
+    activeProviderId: 'openai-default',
+    providers: DEFAULT_PROVIDERS,
+    baseUrl: DEFAULT_BASE_URL,
+    apiKey: '',
+    model: DEFAULT_MODEL,
+    visionModel: '',
+    temperature: 0.3,
+    maxTokens: 4096,
+    thinkingEnabled: false,
+    // auto | reasoning_effort | enable_thinking | thinking | chat_template_kwargs | none
+    thinkingParam: 'auto',
+    systemPrompt: '',
+    targetLanguage: '简体中文',
+    timeoutMs: 120000,
+    maxConcurrency: 2,
+    maxTextLength: 6000,
+    batchSize: 40,
+    streaming: true,
+    autoFallback: true,
+    autoTranslateNew: false,
+    autoTranslateDynamic: true,
+    defaultView: 'translated',
+    translateCode: false,
+    translatePre: false,
+    cacheEnabled: true,
+    debug: false
+  });
+
+  function getProviderById(settings, id) {
+    const list = (settings && Array.isArray(settings.providers)) ? settings.providers : DEFAULT_PROVIDERS;
+    if (id) {
+      const hit = list.find((p) => p && p.id === id);
+      if (hit) return hit;
+    }
+    return list[0] || DEFAULT_PROVIDERS[0];
+  }
+
+  function getActiveProvider(settings) {
+    return getProviderById(settings, settings && settings.activeProviderId);
+  }
+
+  /**
+   * 按优先级顺序返回从 startProviderId（默认为当前 activeProviderId）开始向下顺延的候选列表。
+   */
+  function getFallbackOrder(settings, startProviderId) {
+    const list = (settings && Array.isArray(settings.providers)) ? settings.providers : DEFAULT_PROVIDERS;
+    if (!list.length) return [];
+    const targetId = startProviderId || (settings && settings.activeProviderId);
+    const idx = targetId ? list.findIndex((p) => p && p.id === targetId) : 0;
+    return idx >= 0 ? list.slice(idx) : list.slice();
+  }
+
+  /**
+   * 图片 OCR 需要多模态 OpenAI 接口：按优先级返回可用 OpenAI 接口列表。
+   */
+  function getOcrProviders(settings) {
+    const list = (settings && Array.isArray(settings.providers)) ? settings.providers : DEFAULT_PROVIDERS;
+    const active = getActiveProvider(settings);
+    const openaiList = list.filter((p) => p && p.type === PROVIDER_TYPES.OPENAI);
+    if (!openaiList.length) return [];
+    if (active && active.type === PROVIDER_TYPES.OPENAI) {
+      return [active, ...openaiList.filter((p) => p.id !== active.id)];
+    }
+    const withVision = openaiList.filter((p) => p.visionModel);
+    const withoutVision = openaiList.filter((p) => !p.visionModel);
+    return [...withVision, ...withoutVision];
+  }
+
+  function getOcrProvider(settings) {
+    return getOcrProviders(settings)[0] || null;
+  }
+
   function sanitizeSettings(raw) {
     const d = DEFAULT_SETTINGS;
     raw = raw || {};
+    const providers = sanitizeProvidersList(raw);
+    const activeId = str(raw.activeProviderId, '').trim();
+    const active = providers.find((p) => p.id === activeId) || providers[0];
+    const firstOpenAI = providers.find((p) => p.type === PROVIDER_TYPES.OPENAI) || null;
     const maxTextLength = clamp(Number(raw.maxTextLength), LIMITS.maxTextLength.min, LIMITS.maxTextLength.max, d.maxTextLength);
+
+    const isOpenAI = active.type === PROVIDER_TYPES.OPENAI;
+    const refOpenAI = isOpenAI ? active : (firstOpenAI || createDefaultOpenAIProvider());
+
     return {
-      baseUrl: normalizeBaseUrl(raw.baseUrl || d.baseUrl),
-      apiKey: str(raw.apiKey, d.apiKey).trim(),
-      model: str(raw.model, d.model).trim() || d.model,
-      visionModel: str(raw.visionModel, d.visionModel).trim(),
-      temperature: clamp(Number(raw.temperature), LIMITS.temperature.min, LIMITS.temperature.max, d.temperature),
-      maxTokens: Math.round(clamp(Number(raw.maxTokens), LIMITS.maxTokens.min, LIMITS.maxTokens.max, d.maxTokens)),
-      thinkingEnabled: bool(raw.thinkingEnabled, d.thinkingEnabled),
-      thinkingParam: ['auto', 'reasoning_effort', 'enable_thinking', 'thinking', 'chat_template_kwargs', 'none'].includes(raw.thinkingParam)
-        ? raw.thinkingParam
-        : d.thinkingParam,
-      systemPrompt: str(raw.systemPrompt, d.systemPrompt),
+      activeProviderId: active.id,
+      providers,
+      baseUrl: isOpenAI ? active.baseUrl : (active.baseUrl || refOpenAI.baseUrl),
+      apiKey: isOpenAI ? active.apiKey : '',
+      model: isOpenAI ? active.model : active.name,
+      visionModel: refOpenAI.visionModel || '',
+      temperature: refOpenAI.temperature,
+      maxTokens: refOpenAI.maxTokens,
+      thinkingEnabled: refOpenAI.thinkingEnabled,
+      thinkingParam: refOpenAI.thinkingParam,
+      systemPrompt: refOpenAI.systemPrompt,
       targetLanguage: str(raw.targetLanguage, d.targetLanguage).trim() || d.targetLanguage,
-      timeoutMs: Math.round(clamp(Number(raw.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, d.timeoutMs)),
+      timeoutMs: Math.round(clamp(Number(active.timeoutMs || raw.timeoutMs), LIMITS.timeoutMs.min, LIMITS.timeoutMs.max, d.timeoutMs)),
       maxConcurrency: Math.round(clamp(Number(raw.maxConcurrency), LIMITS.maxConcurrency.min, LIMITS.maxConcurrency.max, d.maxConcurrency)),
       maxTextLength: Math.round(maxTextLength),
       batchSize: Math.round(clamp(Number(raw.batchSize), LIMITS.batchSize.min, LIMITS.batchSize.max, d.batchSize)),
-      streaming: bool(raw.streaming, d.streaming),
+      streaming: isOpenAI ? bool(active.streaming, d.streaming) : false,
+      autoFallback: bool(raw.autoFallback, d.autoFallback),
       autoTranslateNew: bool(raw.autoTranslateNew, d.autoTranslateNew),
       autoTranslateDynamic: bool(raw.autoTranslateDynamic, d.autoTranslateDynamic),
       defaultView: raw.defaultView === 'original' ? 'original' : 'translated',
@@ -224,11 +461,27 @@
   }
 
   /**
-   * 返回给内容脚本的公开配置。绝不包含 apiKey。
+   * 返回给内容脚本与弹窗的公开配置。绝不包含 apiKey 与 baseUrl。
    */
   function toPublicSettings(settings) {
     const s = sanitizeSettings(settings);
+    const active = getActiveProvider(s);
+    const providersSummary = s.providers.map((p, idx) => ({
+      id: p.id,
+      name: p.name,
+      type: p.type,
+      builtin: !!p.builtin,
+      priority: idx + 1,
+      model: p.type === PROVIDER_TYPES.OPENAI ? p.model : '',
+      badge: providerLabel(p)
+    }));
     return {
+      activeProviderId: active.id,
+      activeProviderType: active.type,
+      activeProviderName: active.name,
+      activeProviderBadge: providerLabel(active),
+      autoFallback: s.autoFallback,
+      providersSummary,
       targetLanguage: s.targetLanguage,
       maxConcurrency: s.maxConcurrency,
       maxTextLength: s.maxTextLength,
@@ -246,15 +499,568 @@
     };
   }
 
+  /**
+   * 清洗公开设置（供内容脚本/弹窗使用，不触发全量 providers 校验）。
+   */
+  function sanitizePublicSettings(raw) {
+    raw = raw || {};
+    const base = toPublicSettings(raw);
+    if (raw.activeProviderId) base.activeProviderId = String(raw.activeProviderId);
+    if (raw.activeProviderType && VALID_PROVIDER_TYPES.has(raw.activeProviderType)) {
+      base.activeProviderType = raw.activeProviderType;
+    }
+    if (raw.activeProviderName) base.activeProviderName = String(raw.activeProviderName);
+    if (raw.activeProviderBadge) base.activeProviderBadge = String(raw.activeProviderBadge);
+    if (typeof raw.autoFallback === 'boolean') base.autoFallback = raw.autoFallback;
+    if (raw.model) base.model = String(raw.model);
+    if (Array.isArray(raw.providersSummary)) {
+      base.providersSummary = raw.providersSummary.map((p, idx) => ({
+        id: String((p && p.id) || ''),
+        name: String((p && p.name) || ''),
+        type: String((p && p.type) || 'openai'),
+        builtin: !!(p && p.builtin),
+        priority: (p && Number(p.priority)) || (idx + 1),
+        model: p && p.type === PROVIDER_TYPES.OPENAI ? String(p.model || '') : '',
+        badge: String((p && p.badge) || '')
+      }));
+    }
+    return base;
+  }
+
   NS.settings = {
     DEFAULT_SETTINGS,
+    BUILTIN_PROVIDERS,
+    PROVIDER_TYPES,
     LIMITS,
     sanitize: sanitizeSettings,
+    sanitizePublic: sanitizePublicSettings,
+    sanitizeProvider,
+    createDefaultOpenAIProvider,
+    getActiveProvider,
+    getProviderById,
+    getFallbackOrder,
+    getOcrProvider,
+    getOcrProviders,
+    providerLabel,
     normalizeBaseUrl,
     toPublicSettings,
     clamp,
     str,
     bool
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+
+/* ===== src/translation/lang-codes.js ===== */
+/**
+ * 目标语言规范化、各翻译服务的语种代码映射、轻量同步语种检测。
+ * 参考 kiss-translator 的 languageMappings.js 与 detectFast.js。
+ */
+(function (root) {
+  'use strict';
+  const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
+
+  const TARGET_ALIASES = new Map([
+    ['zh', 'zh-CN'],
+    ['zh-cn', 'zh-CN'],
+    ['zh_cn', 'zh-CN'],
+    ['zh-hans', 'zh-CN'],
+    ['zh_hans', 'zh-CN'],
+    ['zh-sg', 'zh-CN'],
+    ['中文', 'zh-CN'],
+    ['简体中文', 'zh-CN'],
+    ['简中', 'zh-CN'],
+    ['汉语', 'zh-CN'],
+    ['华语', 'zh-CN'],
+    ['simplified chinese', 'zh-CN'],
+    ['chinese (simplified)', 'zh-CN'],
+    ['chinese', 'zh-CN'],
+
+    ['zh-tw', 'zh-TW'],
+    ['zh_tw', 'zh-TW'],
+    ['zh-hk', 'zh-TW'],
+    ['zh_hk', 'zh-TW'],
+    ['zh-mo', 'zh-TW'],
+    ['zh-hant', 'zh-TW'],
+    ['zh_hant', 'zh-TW'],
+    ['繁体中文', 'zh-TW'],
+    ['繁體中文', 'zh-TW'],
+    ['繁中', 'zh-TW'],
+    ['traditional chinese', 'zh-TW'],
+    ['chinese (traditional)', 'zh-TW'],
+
+    ['en', 'en'],
+    ['en-us', 'en'],
+    ['en-gb', 'en'],
+    ['english', 'en'],
+    ['英语', 'en'],
+    ['英文', 'en'],
+
+    ['ja', 'ja'],
+    ['jp', 'ja'],
+    ['ja-jp', 'ja'],
+    ['japanese', 'ja'],
+    ['日本語', 'ja'],
+    ['日语', 'ja'],
+    ['日文', 'ja'],
+
+    ['ko', 'ko'],
+    ['kr', 'ko'],
+    ['ko-kr', 'ko'],
+    ['korean', 'ko'],
+    ['한국어', 'ko'],
+    ['韩语', 'ko'],
+    ['韩文', 'ko'],
+
+    ['fr', 'fr'],
+    ['fr-fr', 'fr'],
+    ['french', 'fr'],
+    ['français', 'fr'],
+    ['法语', 'fr'],
+
+    ['de', 'de'],
+    ['de-de', 'de'],
+    ['german', 'de'],
+    ['deutsch', 'de'],
+    ['德语', 'de'],
+
+    ['es', 'es'],
+    ['es-es', 'es'],
+    ['spanish', 'es'],
+    ['español', 'es'],
+    ['西班牙语', 'es'],
+
+    ['ru', 'ru'],
+    ['ru-ru', 'ru'],
+    ['russian', 'ru'],
+    ['русский', 'ru'],
+    ['俄语', 'ru'],
+
+    ['pt', 'pt'],
+    ['pt-pt', 'pt'],
+    ['pt-br', 'pt'],
+    ['portuguese', 'pt'],
+    ['português', 'pt'],
+    ['葡萄牙语', 'pt'],
+
+    ['it', 'it'],
+    ['it-it', 'it'],
+    ['italian', 'it'],
+    ['italiano', 'it'],
+    ['意大利语', 'it'],
+
+    ['ar', 'ar'],
+    ['arabic', 'ar'],
+    ['العربية', 'ar'],
+    ['阿拉伯语', 'ar'],
+
+    ['th', 'th'],
+    ['thai', 'th'],
+    ['ไทย', 'th'],
+    ['泰语', 'th'],
+
+    ['vi', 'vi'],
+    ['vietnamese', 'vi'],
+    ['tiếng việt', 'vi'],
+    ['越南语', 'vi'],
+
+    ['id', 'id'],
+    ['indonesian', 'id'],
+    ['bahasa indonesia', 'id'],
+    ['印尼语', 'id'],
+
+    ['nl', 'nl'],
+    ['dutch', 'nl'],
+    ['nederlands', 'nl'],
+    ['荷兰语', 'nl'],
+
+    ['pl', 'pl'],
+    ['polish', 'pl'],
+    ['polski', 'pl'],
+    ['波兰语', 'pl'],
+
+    ['tr', 'tr'],
+    ['turkish', 'tr'],
+    ['türkçe', 'tr'],
+    ['土耳其语', 'tr'],
+
+    ['uk', 'uk'],
+    ['ukrainian', 'uk'],
+    ['українська', 'uk'],
+    ['乌克兰语', 'uk']
+  ]);
+
+  function normalizeTargetLang(targetLanguage) {
+    const raw = String(targetLanguage || '').trim();
+    if (!raw) return 'zh-CN';
+    const key = raw.toLowerCase().replace(/\s+/g, ' ');
+    if (TARGET_ALIASES.has(key)) return TARGET_ALIASES.get(key);
+    // 含简繁关键词的自由描述
+    if (/繁體|繁体|traditional/i.test(raw)) return 'zh-TW';
+    if (/简体|中文|汉语|华语|chinese/i.test(raw)) return 'zh-CN';
+    if (/english|英语|英文/i.test(raw)) return 'en';
+    if (/日本語|日语|日文|japanese/i.test(raw)) return 'ja';
+    if (/한국어|韩语|韩文|korean/i.test(raw)) return 'ko';
+    if (/^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$/i.test(raw)) return raw;
+    return raw;
+  }
+
+  function toGoogleCode(targetLanguage) {
+    const norm = normalizeTargetLang(targetLanguage);
+    if (norm === 'zh-Hans') return 'zh-CN';
+    if (norm === 'zh-Hant') return 'zh-TW';
+    return norm;
+  }
+
+  function toMicrosoftCode(targetLanguage) {
+    const norm = normalizeTargetLang(targetLanguage);
+    if (norm === 'zh-CN' || norm === 'zh') return 'zh-Hans';
+    if (norm === 'zh-TW') return 'zh-Hant';
+    return norm;
+  }
+
+  function toBuiltinAICode(targetLanguage) {
+    const norm = normalizeTargetLang(targetLanguage);
+    if (norm === 'zh-CN' || norm === 'zh') return 'zh-Hans';
+    if (norm === 'zh-TW') return 'zh-Hant';
+    return norm;
+  }
+
+  // 简繁独有常见字符集，用于同步快判中文变体
+  const SIMP_CHARS = new Set('国华门车东发风见机体为还这各个样时经长运边开来后别问应当设过对给现进们动两从远义学话谁网达问题单数业农产说认'.split(''));
+  const TRAD_CHARS = new Set('國華門車東發風見機體為還這各個樣時經長運邊開來後別問應當設過對給現進們動兩從遠義學話誰網達問題單數業農產說認'.split(''));
+
+  function detectZhVariant(text) {
+    let trad = 0;
+    let simp = 0;
+    for (const ch of text) {
+      if (TRAD_CHARS.has(ch)) trad += 1;
+      else if (SIMP_CHARS.has(ch)) simp += 1;
+    }
+    return trad > simp ? 'zh-Hant' : 'zh-Hans';
+  }
+
+  function detectLatinVariant(text) {
+    const lower = text.toLowerCase();
+    const countWord = (re) => (lower.match(re) || []).length;
+    const score = { en: 0, de: 0, fr: 0, es: 0 };
+    score.en += countWord(/\b(the|and|is|of|to|in|that|it|you|for|with|on|this|are|not)\b/g);
+    score.de += countWord(/\b(der|die|das|und|ist|nicht|ein|eine|mit|auf|ich)\b/g) + countWord(/[äöüß]/g);
+    score.fr += countWord(/\b(le|la|les|de|des|et|un|une|est|que|pour)\b/g) + countWord(/[çœàâêîôûëïü]/g);
+    score.es += countWord(/\b(el|la|los|las|de|que|y|no|en|un|por|es)\b/g) + countWord(/[ñ¿¡]/g);
+
+    let best = '';
+    let bestScore = 0;
+    for (const [lang, s] of Object.entries(score)) {
+      if (s > bestScore) {
+        best = lang;
+        bestScore = s;
+      }
+    }
+    return bestScore >= 2 ? best : 'en';
+  }
+
+  /**
+   * 同步语种快判（参考 kiss-translator detectFast.js）。
+   * 无法确定但包含拉丁字母时回退 'en'，保证 Translator API 可正常建管线。
+   */
+  function quickDetectLang(text) {
+    const s = String(text || '');
+    if (!s.trim()) return '';
+    if (/[\u3040-\u309f\u30a0-\u30ff]/.test(s)) return 'ja';
+    if (/[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/.test(s)) return 'ko';
+    if (/[\u0400-\u04ff]/.test(s)) return 'ru';
+    if (/[\u0370-\u03ff]/.test(s)) return 'el';
+    if (/[\u0600-\u06ff]/.test(s)) return 'ar';
+    if (/[\u0e00-\u0e7f]/.test(s)) return 'th';
+    if (/[\u0900-\u097f]/.test(s)) return 'hi';
+    if (/[\u3400-\u9fff\uf900-\ufaff]/.test(s)) return detectZhVariant(s);
+    if (/[a-zA-ZÀ-ÿ]/.test(s)) return detectLatinVariant(s);
+    return '';
+  }
+
+  function canonicalBase(code) {
+    const c = String(code || '').trim().toLowerCase();
+    if (!c) return '';
+    if (c === 'zh' || c === 'zh-cn' || c === 'zh-hans' || c === 'zh-sg') return 'zh-hans';
+    if (c === 'zh-tw' || c === 'zh-hant' || c === 'zh-hk' || c === 'zh-mo') return 'zh-hant';
+    return c.split(/[-_]/)[0];
+  }
+
+  function isSameLanguage(sourceCode, targetCode) {
+    const a = canonicalBase(sourceCode);
+    const b = canonicalBase(targetCode);
+    if (!a || !b) return false;
+    return a === b;
+  }
+
+  NS.langCodes = {
+    normalizeTargetLang,
+    toGoogleCode,
+    toMicrosoftCode,
+    toBuiltinAICode,
+    quickDetectLang,
+    isSameLanguage
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
+
+
+/* ===== src/translation/builtin-ai.js ===== */
+/**
+ * Chrome 浏览器内置翻译（BuiltinAI: Translator & LanguageDetector API）。
+ * 参考 fishjar/kiss-translator/src/libs/builtinAI.js 实现：
+ * - 单例缓存 LanguageDetector 与按语种方向缓存 Translator
+ * - "Other generic failures occurred" 异常时自动重置实例缓存实现热恢复
+ * - 若 LanguageDetector 不可用或置信度不足，回退快速同步语言检测
+ */
+(function (root) {
+  'use strict';
+  const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
+  const langCodes = NS.langCodes;
+
+  const translatorMap = new Map();
+  let detectorPromise = null;
+  let lastReliableLang = '';
+
+  function getTranslatorFactory() {
+    if (typeof root.Translator !== 'undefined') return root.Translator;
+    if (typeof globalThis !== 'undefined' && typeof globalThis.Translator !== 'undefined') return globalThis.Translator;
+    return null;
+  }
+
+  function getDetectorFactory() {
+    if (typeof root.LanguageDetector !== 'undefined') return root.LanguageDetector;
+    if (typeof globalThis !== 'undefined' && typeof globalThis.LanguageDetector !== 'undefined') return globalThis.LanguageDetector;
+    return null;
+  }
+
+  function isAvailable() {
+    return !!getTranslatorFactory();
+  }
+
+  function hasDetector() {
+    return !!getDetectorFactory();
+  }
+
+  async function getDetector() {
+    const Detector = getDetectorFactory();
+    if (!Detector) return null;
+    if (!detectorPromise) {
+      detectorPromise = (async () => {
+        try {
+          if (typeof Detector.availability === 'function') {
+            const avail = await Detector.availability();
+            if (avail === 'unavailable' || avail === 'no') {
+              throw new Error('LanguageDetector unavailable');
+            }
+          }
+          return await Detector.create();
+        } catch (err) {
+          detectorPromise = null;
+          throw err;
+        }
+      })();
+    }
+    return detectorPromise;
+  }
+
+  async function detectLanguage(text, confidenceThreshold) {
+    const threshold = Number.isFinite(Number(confidenceThreshold)) ? Number(confidenceThreshold) : 0.4;
+    const sample = String(text || '').trim();
+    if (!sample) return '';
+
+    const Detector = getDetectorFactory();
+    if (Detector) {
+      try {
+        const detector = await getDetector();
+        if (detector && typeof detector.detect === 'function') {
+          const results = await detector.detect(sample.slice(0, 500));
+          if (Array.isArray(results) && results.length) {
+            const top = results[0];
+            if (top && top.detectedLanguage && (top.confidence === undefined || top.confidence >= threshold)) {
+              lastReliableLang = top.detectedLanguage;
+              return top.detectedLanguage;
+            }
+          }
+        }
+      } catch (err) {
+        // 回退同步字符检测，不阻塞翻译流程
+      }
+    }
+
+    const fast = langCodes ? langCodes.quickDetectLang(sample) : '';
+    if (fast) return fast;
+    if (lastReliableLang) return lastReliableLang;
+    return 'en';
+  }
+
+  async function getTranslator(sourceLanguage, targetLanguage) {
+    const Translator = getTranslatorFactory();
+    if (!Translator) {
+      throw new Error('当前环境不支持浏览器内置翻译（需 Chrome 138+ 或开启 chrome://flags/#translation-api）');
+    }
+    const key = `${sourceLanguage}_${targetLanguage}`;
+    if (translatorMap.has(key)) return translatorMap.get(key);
+
+    const promise = (async () => {
+      try {
+        if (typeof Translator.availability === 'function') {
+          const avail = await Translator.availability({ sourceLanguage, targetLanguage });
+          if (avail === 'unavailable' || avail === 'no') {
+            throw new Error(`浏览器内置翻译不支持该语种方向：${sourceLanguage} -> ${targetLanguage}`);
+          }
+        }
+        const instance = await Translator.create({ sourceLanguage, targetLanguage });
+        translatorMap.set(key, instance);
+        return instance;
+      } catch (err) {
+        translatorMap.delete(key);
+        throw err;
+      }
+    })();
+
+    translatorMap.set(key, promise);
+    return promise;
+  }
+
+  function resetCache() {
+    translatorMap.clear();
+    detectorPromise = null;
+  }
+
+  async function translateWithInstance(translator, text) {
+    const raw = String(text || '');
+    if (!raw.includes('\n')) {
+      return String(await translator.translate(raw) || '');
+    }
+    // 保留原有换行结构
+    const lines = raw.split('\n');
+    const out = [];
+    for (const line of lines) {
+      if (!line.trim()) {
+        out.push(line);
+      } else {
+        out.push(String(await translator.translate(line) || ''));
+      }
+    }
+    return out.join('\n');
+  }
+
+  async function translateText(text, targetLanguage, options) {
+    options = options || {};
+    const raw = String(text || '');
+    if (!raw.trim()) return '';
+    if (options.signal && options.signal.aborted) {
+      const err = new Error('任务已取消');
+      err.name = 'AbortError';
+      throw err;
+    }
+
+    const targetCode = langCodes ? langCodes.toBuiltinAICode(targetLanguage) : 'zh-Hans';
+    let sourceLang = options.sourceLanguage && options.sourceLanguage !== 'auto'
+      ? options.sourceLanguage
+      : await detectLanguage(raw);
+    if (!sourceLang) sourceLang = 'en';
+
+    if (langCodes && langCodes.isSameLanguage(sourceLang, targetCode)) {
+      return raw;
+    }
+
+    try {
+      const translator = await getTranslator(sourceLang, targetCode);
+      if (options.signal && options.signal.aborted) {
+        const err = new Error('任务已取消');
+        err.name = 'AbortError';
+        throw err;
+      }
+      return await translateWithInstance(translator, raw);
+    } catch (err) {
+      if (err && err.message && err.message.includes('Other generic failures occurred')) {
+        translatorMap.clear();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * 批量并行翻译条目。每条完成立即回调 onEntry({ id, text }, true)。
+   */
+  async function translateBatch(items, targetLanguage, options) {
+    options = options || {};
+    const list = Array.isArray(items) ? items : [];
+    const entries = new Map();
+    const missing = [];
+    const signal = options.signal;
+    const concurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 3));
+
+    if (!list.length) return { entries, missing };
+    if (!isAvailable()) {
+      throw new Error('当前环境不支持浏览器内置翻译（需 Chrome 138+ 或开启 chrome://flags/#translation-api）');
+    }
+
+    let cursor = 0;
+    let fatalError = null;
+
+    const worker = async () => {
+      while (cursor < list.length) {
+        if (signal && signal.aborted) {
+          const err = new Error('任务已取消');
+          err.name = 'AbortError';
+          throw err;
+        }
+        const idx = cursor++;
+        const item = list[idx];
+        if (!item) continue;
+        try {
+          const translated = await translateText(item.text, targetLanguage, {
+            signal,
+            sourceLanguage: options.sourceLanguage
+          });
+          const outText = String(translated || '').trim() ? String(translated) : String(item.text || '');
+          entries.set(item.id, outText);
+          if (options.onEntry) {
+            try { options.onEntry({ id: item.id, text: outText }, true); } catch (e) { /* ignore */ }
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') throw err;
+          if (!fatalError) fatalError = err;
+          missing.push(item.id);
+        }
+      }
+    };
+
+    const workers = [];
+    const count = Math.min(concurrency, list.length);
+    for (let i = 0; i < count; i += 1) workers.push(worker());
+    await Promise.all(workers);
+
+    if (entries.size === 0 && fatalError) {
+      throw fatalError;
+    }
+    return { entries, missing };
+  }
+
+  async function testConnection(targetLanguage) {
+    if (!isAvailable()) {
+      throw new Error('当前浏览器不支持 BuiltinAI（Translator API 不可用，需 Chrome 138+ 或开启实验标志）');
+    }
+    const started = Date.now();
+    const sample = await translateText('Hello world', targetLanguage || '简体中文', { sourceLanguage: 'en' });
+    return {
+      ok: true,
+      latencyMs: Date.now() - started,
+      sample: String(sample || '').slice(0, 200)
+    };
+  }
+
+  NS.builtinAI = {
+    isAvailable,
+    hasDetector,
+    detectLanguage,
+    translateText,
+    translateBatch,
+    testConnection,
+    resetCache
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
@@ -367,18 +1173,18 @@
 
 /* ===== src/translation/api-client.js ===== */
 /**
- * OpenAI-compatible Chat Completions API 客户端（仅在 background 运行，持有 API Key）。
- *
- * 特点：
- * - 动态生成请求体，不向未知模型强制塞 reasoning 参数
- * - SSE 增量解析：UTF-8 跨 chunk、不完整行缓存、[DONE]
- * - 非流式与流式（无 SSE content-type 时自动降级）
- * - 统一可读错误（HTTP 4xx/5xx / timeout / JSON 失败 / 中断）
+ * 统一翻译客户端（仅在 background 与设置页测试时运行，持有 API Key）。
+ * 支持 4 类后端：
+ * - openai:     OpenAI-compatible Chat Completions（含流式 SSE 与多模态 OCR）
+ * - builtin-ai: 浏览器内置 AI（Translator & LanguageDetector）
+ * - google:     Google 翻译网络接口（免费免 Key，批量聚合 + 逐条兜底对齐）
+ * - microsoft:  Microsoft Edge 翻译接口（原生 JSON 数组批量 + JWT Auth 自动降级）
  */
 (function (root) {
   'use strict';
   const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
   const settingsLib = NS.settings;
+  const langCodes = NS.langCodes;
 
   class ApiError extends Error {
     constructor(message, options) {
@@ -412,13 +1218,11 @@
     let param = s.thinkingParam;
     if (param === 'auto') {
       const m = s.model.toLowerCase();
-      if (/(^|[^a-z0-9])(o1|o3|o4|gpt-5)([^a-z0-9]|$)/i.test(m)) param = 'reasoning_effort';
+      if (/(^|[^a-z0-9])(o1|o3|o4|gpt-5)([^a-z0-9]|$)/i.test(m) || /gemini/i.test(m)) param = 'reasoning_effort';
       else if (/qwen|qwq/i.test(m)) param = 'enable_thinking';
       else if (/glm|kimi|thinking|reasoner|deepseek-r1/i.test(m)) param = 'thinking';
-      else param = 'none'; // 未知模型不发送任何 thinking 参数，避免 400。用户可在设置中显式选择格式。
+      else param = 'none';
     }
-    // enabled=false 时同样保留 param：向默认开启思考的模型（Qwen3/GLM 等）
-    // 显式发送"关闭"信号，而不是什么都不发。
     return { enabled: !!(s.thinkingEnabled && param !== 'none'), param, model: s.model };
   }
 
@@ -430,10 +1234,6 @@
     return messages;
   }
 
-  /**
-   * 动态生成 Chat Completions 请求体。
-   * options: {stream, maxTokens, forceSystem?, messages?, temperatureDisable?}
-   */
   function buildRequestBody(settings, messages, options) {
     options = options || {};
     const s = settingsLib.sanitize(settings || {});
@@ -446,34 +1246,32 @@
     if (options.stream !== undefined) body.stream = !!options.stream;
     else body.stream = !!s.streaming;
 
-    const reasoningStyle = thinking.param === 'reasoning_effort' && isReasoningModelName(thinking.model);
-    if (!options.omitTemperature && !reasoningStyle) {
+    const openAiReasoningModel = thinking.param === 'reasoning_effort' && isReasoningModelName(thinking.model);
+    if (!options.omitTemperature && !openAiReasoningModel) {
       body.temperature = s.temperature;
     }
 
     const maxTokens = Math.round(Number(options.maxTokens !== undefined ? options.maxTokens : s.maxTokens) || 0);
-    const useCompletionTokens = reasoningStyle;
-    if (useCompletionTokens) {
+    if (openAiReasoningModel) {
       body.max_completion_tokens = maxTokens;
     } else {
       body.max_tokens = maxTokens;
     }
 
-    // 无论开启还是关闭，都按所选格式显式声明 thinking 状态：
-    // - 关闭时不发参数会导致 Qwen3/GLM-4.x 等"默认思考"的模型照常输出思维链。
-    if (thinking.param === 'reasoning_effort' && reasoningStyle) {
+    if (thinking.param === 'reasoning_effort') {
       if (thinking.enabled) {
         body.reasoning_effort = 'medium';
       } else {
         const m = String(thinking.model || '').toLowerCase();
-        body.reasoning_effort = /gpt-5/i.test(m) ? 'minimal' : 'low';
+        if (/gemini/i.test(m)) body.reasoning_effort = 'none';
+        else if (/gpt-5/i.test(m)) body.reasoning_effort = 'minimal';
+        else body.reasoning_effort = 'low';
       }
     } else if (thinking.param === 'enable_thinking') {
       body.enable_thinking = thinking.enabled;
     } else if (thinking.param === 'thinking') {
       body.thinking = { type: thinking.enabled ? 'enabled' : 'disabled' };
     } else if (thinking.param === 'chat_template_kwargs') {
-      // vLLM / llama.cpp server 等本地推理服务通用的模板变量格式。
       body.chat_template_kwargs = { enable_thinking: thinking.enabled };
     }
     return { body, endpoint: endpointFor(s.baseUrl), settings: s };
@@ -552,7 +1350,6 @@
     return '';
   }
 
-  /** 提取思维链增量（reasoning_content / reasoning）。译文正文不包含这部分。 */
   function extractReasoningDelta(json) {
     if (!json || typeof json !== 'object') return '';
     const choices = Array.isArray(json.choices) ? json.choices : [];
@@ -563,18 +1360,18 @@
     return '';
   }
 
-  async function fetchJson(url, options) {
-    const res = await fetch(url, options);
-    if (!res.ok) throw httpError(res, await readErrorResponse(res), url);
-    try {
-      return await res.json();
-    } catch (err) {
-      throw new ApiError(`API 返回了无法解析的 JSON：${err.message || err}`, { code: 'BAD_JSON', requestUrl: url });
-    }
+  function providerToSettings(baseSettings, provider) {
+    const s = settingsLib.sanitize(baseSettings || {});
+    if (!provider) return s;
+    return settingsLib.sanitize({
+      ...s,
+      activeProviderId: provider.id,
+      providers: [provider, ...s.providers.filter((p) => p.id !== provider.id)]
+    });
   }
 
   /**
-   * 核心请求。onDelta 会在每个 SSE 增量解析后同步调用。
+   * OpenAI-compatible Chat Completions 请求。
    */
   async function requestChatCompletion(settings, userContent, options) {
     options = options || {};
@@ -625,9 +1422,7 @@
         return { fullText: text, raw: data };
       }
 
-      // ---- 流式读取。无论 content-type 是否严格 SSE，都按行解析 data: / 裸 JSON。 ----
       if (!res.body || !res.body.getReader) {
-        // 某些实现虽然请求了 stream 但返回普通 JSON。
         const data = await res.json();
         const text = extractDeltaContent(data);
         if (!text) throw new ApiError('流式 API 未返回可读取内容', { code: 'EMPTY_RESPONSE', requestUrl: endpoint });
@@ -643,7 +1438,7 @@
       let reasoningChars = 0;
 
       const processLine = (line) => {
-        let l = line.replace(/\r$/, '');
+        const l = line.replace(/\r$/, '');
         if (!l.trim() || l.trimStart().startsWith(':')) return;
         let payload = l;
         if (/^data:\s*/i.test(l)) payload = l.replace(/^data:\s*/i, '');
@@ -653,20 +1448,19 @@
         try {
           json = JSON.parse(trimmed);
         } catch (e) {
-          // 某些服务端会输出 "data: {...}" 以外的日志文本，忽略单行。
           return;
         }
         sawAny = true;
         const rdelta = extractReasoningDelta(json);
         if (rdelta && options.onReasoning) {
           reasoningChars += rdelta.length;
-          try { options.onReasoning(rdelta, reasoningChars); } catch (e) { /* 回调异常不应中断请求 */ }
+          try { options.onReasoning(rdelta, reasoningChars); } catch (e) { /* ignore */ }
         }
         const delta = extractDeltaContent(json);
         if (delta) {
           fullText += delta;
           if (options.onDelta) {
-            try { options.onDelta(delta, fullText); } catch (e) { /* 回调异常不应中断请求 */ }
+            try { options.onDelta(delta, fullText); } catch (e) { /* ignore */ }
           }
         }
       };
@@ -689,7 +1483,6 @@
       buffer += tail;
       if (buffer.trim()) processLine(buffer);
 
-      // 某些兼容服务虽然返回 stream:true，但实际响应为单个 JSON（可能带缩进）。
       if (!fullText && rawText.trim()) {
         try {
           const data = JSON.parse(rawText.trim());
@@ -714,9 +1507,9 @@
           code: 'TIMEOUT', timeoutMs, requestUrl: endpoint
         });
       }
-      if (err && err.name === 'TypeError' && /fetch|network|Failed to fetch/i.test(String(err.message || err))) {
+      if (err && err.name === 'TypeError' && /fetch|network|Failed to fetch/i.test(String(err.message || ''))) {
         throw new ApiError(`无法连接到 API：${endpoint}\n请检查 Base URL、服务是否启动、防火墙/证书设置。`, {
-          code: 'NETWORK_ERROR', detail: String(err.message || err), requestUrl: endpoint
+          code: 'NETWORK_ERROR', detail: String(err.message || ''), requestUrl: endpoint
         });
       }
       throw new ApiError(err && err.message ? err.message : String(err), {
@@ -727,18 +1520,430 @@
     }
   }
 
-  async function testConnection(settings) {
+  /* ======================================================================== */
+  /* 并发工具                                                                 */
+  /* ======================================================================== */
+
+  async function runConcurrent(tasks, concurrency, workerFn) {
+    let cursor = 0;
+    const count = Math.min(Math.max(1, concurrency), tasks.length);
+    const workers = [];
+    for (let i = 0; i < count; i += 1) {
+      workers.push((async () => {
+        while (cursor < tasks.length) {
+          const idx = cursor++;
+          await workerFn(tasks[idx], idx);
+        }
+      })());
+    }
+    await Promise.all(workers);
+  }
+
+  /* ======================================================================== */
+  /* 网络 · Microsoft Edge 翻译（参考 kiss-translator microsoft.js）         */
+  /* ======================================================================== */
+
+  let edgeAuthCache = { token: '', expiresAt: 0 };
+
+  async function fetchEdgeAuthToken(authUrl, signal, timeoutMs) {
+    if (edgeAuthCache.token && Date.now() < edgeAuthCache.expiresAt) {
+      return edgeAuthCache.token;
+    }
+    const { controller, cleanup } = createController(signal, Math.min(timeoutMs || 20000, 20000));
+    try {
+      const res = await fetch(authUrl || 'https://edge.microsoft.com/translate/auth', {
+        method: 'GET',
+        signal: controller.signal,
+        cache: 'no-store'
+      });
+      if (!res.ok) throw httpError(res, await readErrorResponse(res), authUrl);
+      const token = (await res.text()).trim();
+      if (!token) throw new ApiError('Microsoft Edge Auth 返回空令牌', { code: 'AUTH_ERROR', requestUrl: authUrl });
+      edgeAuthCache = { token, expiresAt: Date.now() + 8 * 60 * 1000 };
+      return token;
+    } finally {
+      cleanup();
+    }
+  }
+
+  function parseMicrosoftPayload(data) {
+    if (!Array.isArray(data)) return [];
+    return data.map((item) => {
+      if (item && Array.isArray(item.translations)) {
+        return item.translations.map((t) => (t && t.text) || '').join('');
+      }
+      return '';
+    });
+  }
+
+  async function requestMicrosoftChunk(texts, toCode, provider, options) {
+    options = options || {};
+    const base = normalizeBaseUrl(provider.baseUrl || 'https://edge.microsoft.com/translate/translatetext');
+    const timeoutMs = Number(options.timeoutMs || provider.timeoutMs) || 30000;
+    const sep = base.includes('?') ? '&' : '?';
+    const primaryUrl = `${base}${sep}from=&to=${encodeURIComponent(toCode)}&isEnterpriseClient=false`;
+
+    const doPost = async (url, headers, bodyObj) => {
+      const { controller, cleanup } = createController(options.signal, timeoutMs);
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyObj),
+          signal: controller.signal,
+          cache: 'no-store'
+        });
+        if (!res.ok) throw httpError(res, await readErrorResponse(res), url);
+        const data = await res.json();
+        return parseMicrosoftPayload(data);
+      } catch (err) {
+        if (err instanceof ApiError) throw err;
+        if (err && err.name === 'AbortError') {
+          throw new ApiError(`Microsoft 翻译请求超时或已中止`, { code: 'TIMEOUT', requestUrl: url });
+        }
+        throw new ApiError(`Microsoft 翻译请求失败：${err && err.message ? err.message : err}`, {
+          code: 'NETWORK_ERROR', requestUrl: url
+        });
+      } finally {
+        cleanup();
+      }
+    };
+
+    try {
+      return await doPost(primaryUrl, { 'Content-Type': 'application/json' }, texts);
+    } catch (err) {
+      // 401/403 时自动通过 Edge auth 接口拿临时 JWT 走 api-edge 端点降级
+      if (err && (err.status === 401 || err.status === 403)) {
+        const isDefaultEdge = /edge\.microsoft\.com/i.test(base);
+        const authUrl = options.authUrl || (isDefaultEdge ? 'https://edge.microsoft.com/translate/auth' : '');
+        const fallbackBase = options.authFallbackUrl || (isDefaultEdge ? 'https://api-edge.cognitive.microsofttranslator.com/translate' : '');
+        if (authUrl && fallbackBase) {
+          edgeAuthCache = { token: '', expiresAt: 0 };
+          const token = await fetchEdgeAuthToken(authUrl, options.signal, timeoutMs);
+          const fSep = fallbackBase.includes('?') ? '&' : '?';
+          const fUrl = `${fallbackBase}${fSep}from=&to=${encodeURIComponent(toCode)}&api-version=3.0`;
+          return await doPost(
+            fUrl,
+            { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            texts.map((t) => ({ Text: t }))
+          );
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function translateMicrosoftBatch(settings, items, provider, options) {
+    options = options || {};
+    const list = Array.isArray(items) ? items : [];
+    const entries = new Map();
+    if (!list.length) return { entries, missing: [] };
+
+    const toCode = langCodes ? langCodes.toMicrosoftCode(options.targetLanguage || settings.targetLanguage) : 'zh-Hans';
+    const chunks = [];
+    let current = [];
+    let chars = 0;
+    for (const item of list) {
+      const len = String(item.text || '').length;
+      if (current.length && (current.length >= 25 || chars + len > 4500)) {
+        chunks.push(current);
+        current = [];
+        chars = 0;
+      }
+      current.push(item);
+      chars += len;
+    }
+    if (current.length) chunks.push(current);
+
+    await runConcurrent(chunks, 3, async (chunk) => {
+      if (options.signal && options.signal.aborted) {
+        const err = new Error('任务已取消');
+        err.name = 'AbortError';
+        throw err;
+      }
+      const translatedList = await requestMicrosoftChunk(
+        chunk.map((it) => String(it.text || '')),
+        toCode,
+        provider,
+        options
+      );
+      const emitted = [];
+      for (let i = 0; i < chunk.length; i += 1) {
+        const t = translatedList[i];
+        if (typeof t === 'string' && t.trim()) {
+          entries.set(chunk[i].id, t);
+          emitted.push({ id: chunk[i].id, text: t });
+        }
+      }
+      if (emitted.length && options.onEntries) {
+        try { options.onEntries(emitted); } catch (e) { /* ignore */ }
+      }
+    });
+
+    const missing = list.filter((it) => !entries.has(it.id)).map((it) => it.id);
+    return { entries, missing };
+  }
+
+  /* ======================================================================== */
+  /* 网络 · Google 翻译（参考 kiss-translator google.js）                      */
+  /* ======================================================================== */
+
+  function parseGooglePayload(data) {
+    if (!data) return '';
+    if (Array.isArray(data.sentences)) {
+      return data.sentences.map((s) => (s && s.trans) || '').join('');
+    }
+    if (Array.isArray(data) && Array.isArray(data[0])) {
+      return data[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '')).join('');
+    }
+    return '';
+  }
+
+  async function requestGoogleTranslate(text, toCode, provider, options) {
+    options = options || {};
+    const base = normalizeBaseUrl(provider.baseUrl || 'https://translate.googleapis.com/translate_a/single');
+    const timeoutMs = Number(options.timeoutMs || provider.timeoutMs) || 30000;
+    const sep = base.includes('?') ? '&' : '?';
+    const url = `${base}${sep}client=gtx&dt=t&dj=1&ie=UTF-8&oe=UTF-8&sl=auto&tl=${encodeURIComponent(toCode)}`;
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' };
+    if (provider.apiKey) headers.Authorization = `Bearer ${provider.apiKey}`;
+
+    const { controller, cleanup } = createController(options.signal, timeoutMs);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: 'q=' + encodeURIComponent(String(text || '')),
+        signal: controller.signal,
+        cache: 'no-store'
+      });
+      if (!res.ok) throw httpError(res, await readErrorResponse(res), url);
+      const data = await res.json();
+      return parseGooglePayload(data);
+    } catch (err) {
+      if (err instanceof ApiError) throw err;
+      if (err && err.name === 'AbortError') {
+        throw new ApiError('Google 翻译请求超时或已中止', { code: 'TIMEOUT', requestUrl: url });
+      }
+      throw new ApiError(`Google 翻译请求失败：${err && err.message ? err.message : err}`, {
+        code: 'NETWORK_ERROR', requestUrl: url
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  async function translateGoogleBatch(settings, items, provider, options) {
+    options = options || {};
+    const list = Array.isArray(items) ? items : [];
+    const entries = new Map();
+    if (!list.length) return { entries, missing: [] };
+
+    const toCode = langCodes ? langCodes.toGoogleCode(options.targetLanguage || settings.targetLanguage) : 'zh-CN';
+
+    // 将不含换行符的短文本按 \n 打包以提速；含换行符或对齐数量不一致时自动回退逐条请求。
+    const groups = [];
+    let current = [];
+    let chars = 0;
+    for (const item of list) {
+      const t = String(item.text || '');
+      if (t.includes('\n')) {
+        if (current.length) {
+          groups.push(current);
+          current = [];
+          chars = 0;
+        }
+        groups.push([item]);
+        continue;
+      }
+      if (current.length && (current.length >= 10 || chars + t.length > 1500)) {
+        groups.push(current);
+        current = [];
+        chars = 0;
+      }
+      current.push(item);
+      chars += t.length;
+    }
+    if (current.length) groups.push(current);
+
+    const emitGroup = (itemsMap) => {
+      const arr = [];
+      for (const [id, text] of itemsMap) {
+        entries.set(id, text);
+        arr.push({ id, text });
+      }
+      if (arr.length && options.onEntries) {
+        try { options.onEntries(arr); } catch (e) { /* ignore */ }
+      }
+    };
+
+    const translateIndividually = async (group) => {
+      const localMap = new Map();
+      await runConcurrent(group, 4, async (item) => {
+        const translated = await requestGoogleTranslate(item.text, toCode, provider, options);
+        if (typeof translated === 'string' && translated.trim()) {
+          localMap.set(item.id, translated);
+        }
+      });
+      emitGroup(localMap);
+    };
+
+    await runConcurrent(groups, 4, async (group) => {
+      if (options.signal && options.signal.aborted) {
+        const err = new Error('任务已取消');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (group.length === 1) {
+        const translated = await requestGoogleTranslate(group[0].text, toCode, provider, options);
+        if (typeof translated === 'string' && translated.trim()) {
+          emitGroup([[group[0].id, translated]]);
+        }
+        return;
+      }
+
+      const joined = group.map((it) => String(it.text || '')).join('\n');
+      const translatedJoined = await requestGoogleTranslate(joined, toCode, provider, options);
+      const parts = String(translatedJoined || '').split('\n');
+      const aligned = parts.length === group.length
+        && parts.every((p, idx) => p.trim() || !String(group[idx].text || '').trim());
+
+      if (aligned) {
+        const pairs = [];
+        for (let i = 0; i < group.length; i += 1) {
+          pairs.push([group[i].id, parts[i]]);
+        }
+        emitGroup(pairs);
+      } else {
+        await translateIndividually(group);
+      }
+    });
+
+    const missing = list.filter((it) => !entries.has(it.id)).map((it) => it.id);
+    return { entries, missing };
+  }
+
+  /* ======================================================================== */
+  /* 统一调度（批量 / 单条 / 测试 / OCR）                                      */
+  /* ======================================================================== */
+
+  async function translateBatch(settings, items, options) {
+    options = options || {};
+    const s = settingsLib.sanitize(settings || {});
+    const provider = options.provider || settingsLib.getActiveProvider(s);
+    const targetLanguage = options.targetLanguage || s.targetLanguage;
+
+    if (provider.type === settingsLib.PROVIDER_TYPES.MICROSOFT) {
+      return translateMicrosoftBatch(s, items, provider, { ...options, targetLanguage });
+    }
+    if (provider.type === settingsLib.PROVIDER_TYPES.GOOGLE) {
+      return translateGoogleBatch(s, items, provider, { ...options, targetLanguage });
+    }
+    if (provider.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI) {
+      if (!NS.builtinAI) {
+        throw new ApiError('BuiltinAI 模块未加载', { code: 'BUILTIN_UNAVAILABLE' });
+      }
+      return NS.builtinAI.translateBatch(items, targetLanguage, {
+        signal: options.signal,
+        concurrency: 3,
+        onEntry: (entry) => {
+          if (entry && options.onEntries) options.onEntries([entry]);
+        }
+      });
+    }
+
+    const eff = providerToSettings(s, provider);
+    const messages = [
+      { role: 'system', content: NS.prompts.buildBatchSystemPrompt(eff, targetLanguage) },
+      { role: 'user', content: NS.prompts.buildBatchUserPrompt(items, targetLanguage) }
+    ];
+    return requestChatCompletion(eff, null, {
+      messages,
+      onDelta: options.onDelta,
+      onReasoning: options.onReasoning,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs || eff.timeoutMs
+    });
+  }
+
+  async function translateSingle(settings, text, options) {
+    options = options || {};
+    const s = settingsLib.sanitize(settings || {});
+    const provider = options.provider || settingsLib.getActiveProvider(s);
+    const targetLanguage = options.targetLanguage || s.targetLanguage;
+    const raw = String(text || '').trim();
+    if (!raw) throw new ApiError('缺少要翻译的文本', { code: 'EMPTY_INPUT' });
+
+    if (provider.type === settingsLib.PROVIDER_TYPES.MICROSOFT) {
+      const toCode = langCodes ? langCodes.toMicrosoftCode(targetLanguage) : 'zh-Hans';
+      const list = await requestMicrosoftChunk([raw], toCode, provider, options);
+      return { fullText: list[0] || '', raw: list };
+    }
+    if (provider.type === settingsLib.PROVIDER_TYPES.GOOGLE) {
+      const toCode = langCodes ? langCodes.toGoogleCode(targetLanguage) : 'zh-CN';
+      const out = await requestGoogleTranslate(raw, toCode, provider, options);
+      return { fullText: out || '', raw: null };
+    }
+    if (provider.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI) {
+      if (!NS.builtinAI) throw new ApiError('BuiltinAI 模块未加载', { code: 'BUILTIN_UNAVAILABLE' });
+      const out = await NS.builtinAI.translateText(raw, targetLanguage, { signal: options.signal });
+      return { fullText: out || '', raw: null };
+    }
+
+    const eff = providerToSettings(s, provider);
+    const messages = [
+      { role: 'system', content: NS.prompts.buildSingleSystemPrompt(eff, targetLanguage) },
+      { role: 'user', content: NS.prompts.buildSingleUserPrompt(raw, targetLanguage) }
+    ];
+    return requestChatCompletion(eff, null, {
+      messages,
+      stream: options.stream !== undefined ? options.stream : eff.streaming,
+      maxTokens: options.maxTokens || Math.max(1024, Math.min(8000, eff.maxTokens * 2)),
+      timeoutMs: options.timeoutMs || eff.timeoutMs,
+      signal: options.signal,
+      onDelta: options.onDelta,
+      onReasoning: options.onReasoning
+    });
+  }
+
+  async function testConnection(settings, options) {
+    options = options || {};
     const started = Date.now();
     const s = settingsLib.sanitize(settings || {});
+    const provider = options.provider
+      || (options.providerId ? settingsLib.getProviderById(s, options.providerId) : settingsLib.getActiveProvider(s));
+    const timeoutCap = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : null;
+
+    if (provider.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI) {
+      if (!NS.builtinAI) throw new ApiError('BuiltinAI 模块未加载', { code: 'BUILTIN_UNAVAILABLE' });
+      return NS.builtinAI.testConnection(s.targetLanguage);
+    }
+
+    if (provider.type === settingsLib.PROVIDER_TYPES.GOOGLE) {
+      const toCode = langCodes ? langCodes.toGoogleCode(s.targetLanguage) : 'zh-CN';
+      const timeoutMs = timeoutCap ? Math.min(provider.timeoutMs || 30000, timeoutCap) : Math.min(provider.timeoutMs || 30000, 15000);
+      const sample = await requestGoogleTranslate('Hello world', toCode, provider, { timeoutMs });
+      return { ok: true, latencyMs: Date.now() - started, sample: String(sample || '').slice(0, 200) };
+    }
+
+    if (provider.type === settingsLib.PROVIDER_TYPES.MICROSOFT) {
+      const toCode = langCodes ? langCodes.toMicrosoftCode(s.targetLanguage) : 'zh-Hans';
+      const timeoutMs = timeoutCap ? Math.min(provider.timeoutMs || 30000, timeoutCap) : Math.min(provider.timeoutMs || 30000, 15000);
+      const list = await requestMicrosoftChunk(['Hello world'], toCode, provider, { timeoutMs });
+      return { ok: true, latencyMs: Date.now() - started, sample: String(list[0] || '').slice(0, 200) };
+    }
+
+    const eff = providerToSettings(s, provider);
     const messages = [
       { role: 'system', content: 'You are a translation API connection test. Reply with exactly: OK' },
       { role: 'user', content: 'Reply with exactly: OK' }
     ];
-    const result = await requestChatCompletion(s, null, {
+    const timeoutMs = timeoutCap ? Math.min(eff.timeoutMs, timeoutCap) : Math.min(eff.timeoutMs, 30000);
+    const result = await requestChatCompletion(eff, null, {
       messages,
       stream: false,
-      maxTokens: 16,
-      timeoutMs: Math.min(s.timeoutMs, 30000)
+      maxTokens: 256,
+      timeoutMs
     });
     return {
       ok: true,
@@ -748,14 +1953,52 @@
   }
 
   /**
-   * 多模态 OCR 翻译（OpenAI image_url 格式）。options.signal 用于取消。
+   * 探测单个翻译服务的可用性，不抛出异常，返回统一状态对象。
+   */
+  async function probeProvider(settings, provider, options) {
+    options = options || {};
+    const started = Date.now();
+    try {
+      const res = await testConnection(settings, {
+        provider,
+        timeoutMs: Number(options.timeoutMs) || 8000
+      });
+      return {
+        id: provider.id,
+        name: provider.name,
+        type: provider.type,
+        ok: true,
+        latencyMs: res && res.latencyMs !== undefined ? res.latencyMs : (Date.now() - started),
+        sample: (res && res.sample) || ''
+      };
+    } catch (err) {
+      return {
+        id: provider.id,
+        name: provider.name,
+        type: provider.type,
+        ok: false,
+        latencyMs: Date.now() - started,
+        error: (err && err.message) ? err.message : String(err || '探测失败'),
+        code: (err && err.code) || 'PROBE_ERROR'
+      };
+    }
+  }
+
+  /**
+   * 多模态 OCR 翻译（OpenAI image_url 格式）。自动选取多模态 OpenAI 配置。
    */
   async function ocrTranslateImage(settings, imageDataUrl, targetLanguage, options) {
     options = options || {};
     const s = settingsLib.sanitize(settings || {});
-    const model = s.visionModel || s.model;
-    const system = NS.prompts.buildImageOcrSystemPrompt(s, targetLanguage);
-    // showOriginal=false: 只要译文，模型输出量减半，等待时间更短
+    const ocrProvider = settingsLib.getOcrProvider(s);
+    if (!ocrProvider) {
+      throw new ApiError('图片 OCR 翻译需要 OpenAI 兼容的多模态接口，请先在设置中添加并配置支持视觉的 OpenAI 接口。', {
+        code: 'NO_OCR_PROVIDER'
+      });
+    }
+    const eff = providerToSettings(s, ocrProvider);
+    const model = eff.visionModel || eff.model;
+    const system = NS.prompts.buildImageOcrSystemPrompt(eff, targetLanguage);
     const userText = NS.prompts.buildImageOcrUserPrompt(targetLanguage, options.showOriginal);
     const messages = [
       { role: 'system', content: system },
@@ -767,15 +2010,13 @@
         ]
       }
     ];
-    // 流式：把模型的增量输出（含 reasoning）实时回调出去，供 OCR 弹窗展示，
-    // 避免"模型在输出但用户在等无响应的请求"的观感问题。
     const streaming = !!(options.stream || options.onDelta || options.onReasoning);
-    const result = await requestChatCompletion(s, null, {
+    const result = await requestChatCompletion(eff, null, {
       messages,
       model,
       stream: streaming,
-      maxTokens: Math.max(1024, Math.min(8000, s.maxTokens * 2)),
-      timeoutMs: s.timeoutMs,
+      maxTokens: Math.max(1024, Math.min(8000, eff.maxTokens * 2)),
+      timeoutMs: eff.timeoutMs,
       signal: options.signal,
       onDelta: options.onDelta,
       onReasoning: options.onReasoning
@@ -792,7 +2033,12 @@
   NS.apiClient = {
     ApiError,
     requestChatCompletion,
+    translateBatch,
+    translateSingle,
+    translateGoogleBatch,
+    translateMicrosoftBatch,
     testConnection,
+    probeProvider,
     ocrTranslateImage,
     buildRequestBody,
     endpointFor,
@@ -1158,16 +2404,18 @@
   const NS = (root.AITranslatorExt = root.AITranslatorExt || {});
   const logger = NS.logger;
 
-  const MENU_PARENT = 'ai-page-translator';
   const CONTENT_FILES = [
     'src/utils/hash.js',
     'src/utils/logger.js',
     'src/utils/dom-utils.js',
     'src/storage/defaults.js',
+    'src/translation/lang-codes.js',
+    'src/translation/builtin-ai.js',
     'src/translation/prompts.js',
     'src/translation/output-parser.js',
     'src/translation/priority-queue.js',
     'src/translation/task-queue.js',
+    'src/content/site-rules.js',
     'src/content/page-scanner.js',
     'src/content/mutation-watcher.js',
     'src/content/visibility-watcher.js',
@@ -1189,46 +2437,39 @@
     } catch (e) { /* ignore */ }
   }
 
-  function createMenus() {
-    // boot / onInstalled / onStartup 可能并发触发，整个 SW 生命周期只创建一次。
-    if (menuCreatePromise) return menuCreatePromise;
+  function createMenus(force) {
+    // boot / onInstalled / onStartup 可能并发触发；force=true（如 onInstalled）时强制重建。
+    if (menuCreatePromise && !force) return menuCreatePromise;
     menuCreatePromise = new Promise((resolve) => {
       try {
         chrome.contextMenus.removeAll(() => {
-          createOne({
-            id: MENU_PARENT,
-            title: 'AI 网页翻译',
-            contexts: ['page', 'selection', 'image', 'video']
-          });
-          createOne({
-            id: 'translate-page',
-            parentId: MENU_PARENT,
-            title: '翻译当前网页',
-            contexts: ['page']
-          });
+          void chrome.runtime.lastError;
+          // 单匹配场景（选中文本/图片/视频）直接出现在一级菜单，不嵌套父级菜单；
+          // 多匹配场景（普通网页右键）由浏览器自动归入二级，避免出现三级菜单。
           createOne({
             id: 'translate-selection',
-            parentId: MENU_PARENT,
-            title: '翻译选中文本',
+            title: '翻译 "%s"',
             contexts: ['selection']
           });
           createOne({
-            id: 'toggle-original',
-            parentId: MENU_PARENT,
-            title: '显示原文 / 恢复译文',
-            contexts: ['page']
-          });
-          createOne({
             id: 'translate-image',
-            parentId: MENU_PARENT,
             title: '翻译图片中的文字',
             contexts: ['image']
           });
           createOne({
             id: 'translate-video',
-            parentId: MENU_PARENT,
             title: '翻译视频画面文字',
             contexts: ['video']
+          });
+          createOne({
+            id: 'translate-page',
+            title: '翻译当前网页',
+            contexts: ['page']
+          });
+          createOne({
+            id: 'toggle-original',
+            title: '显示原文 / 恢复译文',
+            contexts: ['page']
           });
           resolve();
         });
@@ -1314,15 +2555,26 @@
       return;
     }
 
+    const sendWithRetry = async (msg) => {
+      const resp = await sendToTab(tab.id, msg);
+      if (resp && resp.__error) {
+        const retriedReady = await ensureContentScript(tab.id);
+        if (retriedReady) {
+          return sendToTab(tab.id, msg);
+        }
+      }
+      return resp;
+    };
+
     switch (menuId) {
       case 'translate-page':
-        await sendToTab(tab.id, { type: 'translatePage' });
+        await sendWithRetry({ type: 'translatePage' });
         break;
       case 'translate-selection':
-        await sendToTab(tab.id, { type: 'translateSelection', text: (info.selectionText || '').slice(0, 50000) });
+        await sendWithRetry({ type: 'translateSelection', text: (info.selectionText || '').slice(0, 50000) });
         break;
       case 'toggle-original':
-        await sendToTab(tab.id, { type: 'toggleView' });
+        await sendWithRetry({ type: 'toggleView' });
         break;
       default:
         break;
@@ -1334,6 +2586,8 @@
     try {
       chrome.contextMenus.update('toggle-original', {
         title: mode === 'original' ? '恢复译文' : '查看原文'
+      }, () => {
+        void chrome.runtime.lastError;
       });
     } catch (e) { /* menu may not exist yet */ }
   }
@@ -1804,7 +3058,7 @@
 
 /* ===== src/background/message-router.js ===== */
 /**
- * background 消息路由。翻译 API 调用、缓存读写、设置读写全部在这里完成。
+ * background 消息路由。翻译 API 调用、缓存读写、设置读写、优先级顺延与重新检测全部在这里完成。
  * 内容脚本只发送 batchId + 文本，永远拿不到 apiKey。
  */
 (function (root) {
@@ -1815,6 +3069,39 @@
   let settingsCache = null;
   let settingsCacheAt = 0;
 
+  // 运行时服务健康状态：providerId -> { status: 'ok'|'failed', error, latencyMs, checkedAt }
+  const providerHealth = new Map();
+
+  function setProviderHealth(providerId, patch) {
+    if (!providerId) return;
+    const prev = providerHealth.get(providerId) || {};
+    providerHealth.set(providerId, {
+      status: patch.status || prev.status || 'unknown',
+      error: patch.error !== undefined ? String(patch.error || '') : (prev.error || ''),
+      latencyMs: patch.latencyMs !== undefined ? Number(patch.latencyMs) || 0 : (prev.latencyMs || 0),
+      checkedAt: patch.checkedAt || Date.now()
+    });
+  }
+
+  function getHealthSnapshot() {
+    const out = {};
+    for (const [id, info] of providerHealth.entries()) {
+      out[id] = { ...info };
+    }
+    return out;
+  }
+
+  async function broadcastSettingsUpdated() {
+    try {
+      const tabs = await chrome.tabs.query({});
+      for (const tab of tabs || []) {
+        if (tab && tab.id && /^https?:\/\//i.test(tab.url || '')) {
+          contextMenus.sendToTab(tab.id, { type: 'settingsUpdated' });
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   async function getSettings(force) {
     const now = Date.now();
     if (!force && settingsCache && now - settingsCacheAt < 3000) return settingsCache;
@@ -1822,8 +3109,6 @@
       const data = await chrome.storage.local.get('settings');
       settingsCache = settingsLib.sanitize(data.settings);
     } catch (err) {
-      // 极少数环境 storage 不可用（例如测试用单进程 Chrome）。使用内存设置兜底，
-      // 保证翻译功能仍然可用。
       logger.warn('chrome.storage.local 不可用，使用内存设置', err);
       settingsCache = settingsCache || settingsLib.sanitize({});
     }
@@ -1841,6 +3126,71 @@
     settingsCache = clean;
     settingsCacheAt = Date.now();
     return clean;
+  }
+
+  async function switchActiveProvider(providerId, healthPatch) {
+    if (healthPatch && providerId) {
+      setProviderHealth(providerId, healthPatch);
+    }
+    const cur = await getSettings(true);
+    let clean = cur;
+    if (providerId && cur.activeProviderId !== providerId) {
+      clean = await saveSettings({ ...cur, activeProviderId: providerId });
+      await broadcastSettingsUpdated();
+    }
+    return {
+      settings: clean,
+      publicSettings: settingsLib.toPublicSettings(clean),
+      providerHealth: getHealthSnapshot()
+    };
+  }
+
+  /**
+   * 从最高优先级（#1）开始依次探测，直到找到第一个可用服务并设为当前激活服务。
+   */
+  async function redetectProviders(options) {
+    options = options || {};
+    const timeoutMs = Number(options.timeoutMs) || 8000;
+    const settings = await getSettings(true);
+    const list = Array.isArray(settings.providers) ? settings.providers : [];
+    const results = [];
+
+    for (const p of list) {
+      providerHealth.delete(p.id);
+    }
+
+    for (const p of list) {
+      const probe = await apiClient.probeProvider(settings, p, { timeoutMs });
+      results.push(probe);
+      if (probe.ok) {
+        setProviderHealth(p.id, { status: 'ok', error: '', latencyMs: probe.latencyMs });
+        let clean = settings;
+        if (settings.activeProviderId !== p.id) {
+          clean = await saveSettings({ ...settings, activeProviderId: p.id });
+        }
+        await broadcastSettingsUpdated();
+        return {
+          ok: true,
+          activeProviderId: p.id,
+          activeProviderName: p.name,
+          results,
+          settings: clean,
+          publicSettings: settingsLib.toPublicSettings(clean),
+          providerHealth: getHealthSnapshot()
+        };
+      }
+      setProviderHealth(p.id, { status: 'failed', error: probe.error, latencyMs: probe.latencyMs });
+    }
+
+    await broadcastSettingsUpdated();
+    return {
+      ok: false,
+      error: '所有翻译服务均不可用：\n' + results.map((r) => `• ${r.name}: ${r.error}`).join('\n'),
+      results,
+      settings,
+      publicSettings: settingsLib.toPublicSettings(settings),
+      providerHealth: getHealthSnapshot()
+    };
   }
 
   function replyOk(sendResponse, data) {
@@ -1864,24 +3214,99 @@
       .then(async () => {
         switch (message.type) {
           case 'settings.get':
-            return { settings: await getSettings(true) };
+            return { settings: await getSettings(true), providerHealth: getHealthSnapshot() };
           case 'settings.save': {
             const clean = await saveSettings(message.settings);
-            try {
-              const tabs = await chrome.tabs.query({});
-              for (const tab of tabs || []) {
-                if (tab && tab.id && /^https?:\/\//i.test(tab.url || '')) {
-                  contextMenus.sendToTab(tab.id, { type: 'settingsUpdated' });
-                }
-              }
-            } catch (e) { /* ignore */ }
-            return { settings: clean };
+            await broadcastSettingsUpdated();
+            return { settings: clean, providerHealth: getHealthSnapshot() };
+          }
+          case 'settings.setActiveProvider': {
+            const cur = await getSettings(true);
+            const clean = await saveSettings({ ...cur, activeProviderId: message.providerId });
+            await broadcastSettingsUpdated();
+            return {
+              settings: clean,
+              publicSettings: settingsLib.toPublicSettings(clean),
+              providerHealth: getHealthSnapshot()
+            };
           }
           case 'settings.getPublic':
-            return { settings: settingsLib.toPublicSettings(await getSettings(true)) };
+            return {
+              settings: settingsLib.toPublicSettings(await getSettings(true)),
+              providerHealth: getHealthSnapshot()
+            };
+          case 'provider.getHealth':
+            return { providerHealth: getHealthSnapshot() };
+          case 'provider.redetect':
+            return redetectProviders({ timeoutMs: message.timeoutMs || 8000 });
+          case 'provider.applyProbeResults': {
+            const results = Array.isArray(message.results) ? message.results : [];
+            const cur = await getSettings(true);
+            if (message.replace !== false) {
+              for (const p of cur.providers || []) {
+                providerHealth.delete(p.id);
+              }
+            }
+            for (const r of results) {
+              if (!r || !r.id) continue;
+              setProviderHealth(r.id, {
+                status: r.ok ? 'ok' : 'failed',
+                error: r.ok ? '' : (r.error || '不可用'),
+                latencyMs: r.latencyMs || 0
+              });
+            }
+            let clean = cur;
+            if (message.activeProviderId && cur.activeProviderId !== message.activeProviderId) {
+              clean = await saveSettings({ ...cur, activeProviderId: message.activeProviderId });
+            }
+            await broadcastSettingsUpdated();
+            return {
+              settings: clean,
+              publicSettings: settingsLib.toPublicSettings(clean),
+              providerHealth: getHealthSnapshot()
+            };
+          }
+          case 'provider.markFailedAndFallback': {
+            const cur = await getSettings(true);
+            const failedId = message.failedProviderId || cur.activeProviderId;
+            setProviderHealth(failedId, { status: 'failed', error: message.error || '不可用' });
+            if (!cur.autoFallback) {
+              return { ok: false, exhausted: true, error: message.error || '服务不可用', providerHealth: getHealthSnapshot() };
+            }
+            const candidates = settingsLib.getFallbackOrder(cur, failedId).filter((p) => p.id !== failedId);
+            if (!candidates.length) {
+              await broadcastSettingsUpdated();
+              return { ok: false, exhausted: true, error: message.error || '没有更低优先级的备用服务', providerHealth: getHealthSnapshot() };
+            }
+            const next = candidates[0];
+            const switched = await switchActiveProvider(next.id);
+            return {
+              ok: true,
+              exhausted: false,
+              fallbackProvider: { id: next.id, name: next.name, type: next.type },
+              ...switched
+            };
+          }
           case 'translation.test': {
-            const result = await apiClient.testConnection(await getSettings(true));
-            return result;
+            const cur = await getSettings(true);
+            const target = message.provider
+              || (message.providerId ? settingsLib.getProviderById(cur, message.providerId) : settingsLib.getActiveProvider(cur));
+            try {
+              const result = await apiClient.testConnection(cur, {
+                providerId: message.providerId,
+                provider: message.provider,
+                timeoutMs: message.timeoutMs
+              });
+              if (target && target.id) {
+                setProviderHealth(target.id, { status: 'ok', error: '', latencyMs: result.latencyMs || 0 });
+              }
+              return { ...result, providerHealth: getHealthSnapshot() };
+            } catch (err) {
+              if (target && target.id) {
+                setProviderHealth(target.id, { status: 'failed', error: (err && err.message) || String(err) });
+              }
+              throw err;
+            }
           }
 
           case 'cache.getPageRecords':
@@ -1894,7 +3319,6 @@
             return { meta: await cacheStore.getPageMeta(message.pageKey) };
           case 'cache.clearPage': {
             const result = await cacheStore.clearPage(message.pageKey);
-            // 让该页的内容脚本同步清掉内存缓存。
             try {
               if (sender && sender.tab && sender.tab.id) {
                 contextMenus.sendToTab(sender.tab.id, { type: 'pageCacheCleared' });
@@ -1920,12 +3344,10 @@
           case 'ocr.translate':
             return ocrService.translateJob(message.jobId);
           case 'ocr.clear':
-            // OCR 窗口关闭/重载时触发：中止进行中的翻译请求并清掉任务数据。
             ocrService.cancelJob(message.jobId);
             await ocrService.clearPendingJob(message.jobId);
             return { ok: true };
           case 'ocr.resize': {
-            // 记住用户调整过的 OCR 弹窗尺寸，下次打开时恢复。
             await ocrService.saveWindowSize(message.width, message.height);
             return { ok: true };
           }
@@ -1953,8 +3375,6 @@
   }
 
   async function routeTabAction(message) {
-    // 焦点落在 DevTools / 扩展弹窗等特殊窗口时 currentWindow 可能查不到标签页，
-    // 退化为"最近聚焦窗口的活动标签页"；再不行对状态查询优雅降级。
     let tabs = await chrome.tabs.query({ active: true, currentWindow: true });
     let tab = tabs && tabs[0];
     if (!tab || !tab.id || !/^https?:\/\//i.test(tab.url || '')) {
@@ -2005,12 +3425,12 @@
     return resp;
   }
 
+  function isUserAbort(err, signal) {
+    return !!(signal && signal.aborted) || !!(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+  }
+
   /* ---------------- 流式翻译 Port ---------------- */
 
-  /**
-   * OCR 流式翻译 Port：弹窗连上后用 Port 收发。
-   * 模型输出增量（含思维链 reasoning）实时推回弹窗，结束推 done。
-   */
   function setupOcrStreamPorts() {
     chrome.runtime.onConnect.addListener((port) => {
       if (port.name !== 'ocr-translate') return;
@@ -2023,23 +3443,20 @@
 
       port.onMessage.addListener(async (message) => {
         if (!message || message.type !== 'translate' || !message.jobId) return;
-        if (jobId) return; // 一个 Port 只服务一个任务
+        if (jobId) return;
         if (settled) return;
         jobId = String(message.jobId);
         try {
           const result = await NS.ocrService.translateJob(jobId, {
-            // 正文增量：模型输出原文/译文的过程实时给弹窗
             onDelta: (delta) => {
               if (!delta) return;
               send({ type: 'delta', delta: String(delta) });
             },
-            // 思维链增量（reasoning_content）：模型"想"的时候也能看到
             onReasoning: (delta, totalChars) => {
               if (!delta) return;
               send({ type: 'reasoning', delta: String(delta), total: Number(totalChars) || 0 });
             }
           }, {
-            // 是否展示原文（false = 只输出译文，更快）
             showOriginal: message.showOriginal !== false
           });
           settled = true;
@@ -2056,7 +3473,6 @@
       });
 
       port.onDisconnect.addListener(() => {
-        // 弹窗关闭：取消进行中的任务（与 ocr.clear 等价，双保险）
         if (jobId) {
           NS.ocrService.cancelJob(jobId);
           jobId = null;
@@ -2066,10 +3482,7 @@
   }
 
   /**
-   * 自由翻译 Port（Popup 输入框）：粘贴任意文本或图片，流式翻译。
-   * - message.type === 'text'  -> 走单条文本流式翻译
-   * - message.type === 'image' -> 走流式 OCR 翻译（复用 ocrTranslateImage）
-   * 增量（正文 + 思维链）实时推回，结束推 done。AbortController 随 Port 生命周期。
+   * 自由翻译 Port（Popup 输入框）：粘贴任意文本或图片，流式翻译（支持高优先级失败自动顺延）。
    */
   function setupFreeTranslatePorts() {
     chrome.runtime.onConnect.addListener((port) => {
@@ -2083,7 +3496,7 @@
 
       port.onMessage.addListener(async (message) => {
         if (!message || !message.type) return;
-        if (settled || abortController) return; // 一个 Port 只服务一个任务
+        if (settled || abortController) return;
 
         const settings = await getSettings(true);
         abortController = new AbortController();
@@ -2109,19 +3522,55 @@
           } else {
             const text = String(message.text || '').trim();
             if (!text) throw new Error('缺少要翻译的文本');
-            const messages = [
-              { role: 'system', content: prompts.buildSingleSystemPrompt(settings, settings.targetLanguage) },
-              { role: 'user', content: prompts.buildSingleUserPrompt(text, settings.targetLanguage) }
-            ];
-            result = await apiClient.requestChatCompletion(settings, null, {
-              messages,
-              stream: true,
-              maxTokens: Math.max(1024, Math.min(8000, settings.maxTokens * 2)),
-              timeoutMs: settings.timeoutMs,
-              signal,
-              onDelta,
-              onReasoning
-            });
+            const candidates = settings.autoFallback
+              ? settingsLib.getFallbackOrder(settings, settings.activeProviderId)
+              : [settingsLib.getActiveProvider(settings)];
+            const errors = [];
+            let succeeded = false;
+
+            for (let i = 0; i < candidates.length; i += 1) {
+              if (signal.aborted) break;
+              const cand = candidates[i];
+              if (cand.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI && !(NS.builtinAI && NS.builtinAI.isAvailable())) {
+                const msg = 'Service Worker 环境不支持 BuiltinAI';
+                setProviderHealth(cand.id, { status: 'failed', error: msg });
+                errors.push(`${cand.name}: ${msg}`);
+                continue;
+              }
+              try {
+                if (cand.type === settingsLib.PROVIDER_TYPES.OPENAI) {
+                  result = await apiClient.translateSingle(settings, text, {
+                    provider: cand,
+                    stream: true,
+                    maxTokens: Math.max(1024, Math.min(8000, settings.maxTokens * 2)),
+                    timeoutMs: cand.timeoutMs || settings.timeoutMs,
+                    signal,
+                    onDelta,
+                    onReasoning
+                  });
+                } else {
+                  result = await apiClient.translateSingle(settings, text, {
+                    provider: cand,
+                    signal
+                  });
+                }
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                }
+                succeeded = true;
+                break;
+              } catch (err) {
+                if (isUserAbort(err, signal)) throw err;
+                const msg = (err && err.message) ? err.message : String(err);
+                setProviderHealth(cand.id, { status: 'failed', error: msg });
+                errors.push(`${cand.name}: ${msg}`);
+              }
+            }
+
+            if (!succeeded) {
+              throw new Error(errors.length > 1 ? `高优先级接口不可用，已顺延尝试但全部失败：\n${errors.join('\n')}` : (errors[0] || '翻译失败'));
+            }
           }
           settled = true;
           send({ type: 'done', ok: true, result: result.fullText || '' });
@@ -2137,7 +3586,6 @@
       });
 
       port.onDisconnect.addListener(() => {
-        // Popup 关闭等：中止进行中的请求（双保险，避免后台继续消耗）
         if (abortController) {
           try { abortController.abort(); } catch (e) { /* ignore */ }
           abortController = null;
@@ -2169,16 +3617,20 @@
         const items = Array.isArray(message.items) ? message.items.slice(0, 2000) : [];
         if (!items.length) {
           try { port.postMessage({ type: 'error', batchId, error: '翻译批次为空' }); } catch (e) { /* ignore */ }
+          currentBatch = null;
+          abortController = null;
           return;
         }
 
         let progressBuffer = '';
         let progressTimer = null;
         let lastPost = 0;
+        let sentPartial = false;
         const postProgress = () => {
           if (!progressBuffer) return;
           const delta = progressBuffer;
           progressBuffer = '';
+          sentPartial = true;
           try { port.postMessage({ type: 'progress', batchId, delta }); } catch (e) { /* ignore */ }
         };
         const onDelta = (delta) => {
@@ -2195,7 +3647,6 @@
             }, 30);
           }
         };
-        // 模型思维链（reasoning_content）：把增量文本转发给前端展示。
         let reasoningTotal = 0;
         let reasoningPending = '';
         let lastReasoningPost = 0;
@@ -2213,22 +3664,112 @@
 
         try {
           const settings = await getSettings(true);
-          const messages = [
-            { role: 'system', content: prompts.buildBatchSystemPrompt(settings, settings.targetLanguage) },
-            { role: 'user', content: prompts.buildBatchUserPrompt(items, settings.targetLanguage) }
-          ];
-          const result = await apiClient.requestChatCompletion(settings, null, {
-            messages,
-            onDelta,
-            onReasoning,
-            signal: abortController.signal,
-            timeoutMs: settings.timeoutMs
-          });
-          if (progressTimer) clearTimeout(progressTimer);
-          postProgress();
-          try {
-            port.postMessage({ type: 'done', batchId, fullText: result.fullText || '' });
-          } catch (e) { /* ignore */ }
+          const candidates = settings.autoFallback
+            ? settingsLib.getFallbackOrder(settings, settings.activeProviderId)
+            : [settingsLib.getActiveProvider(settings)];
+
+          const errors = [];
+          let finished = false;
+
+          for (let i = 0; i < candidates.length; i += 1) {
+            if (abortController.signal.aborted) {
+              const abortErr = new Error('任务已取消');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            const cand = candidates[i];
+            progressBuffer = '';
+            if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+            sentPartial = false;
+
+            if (cand.type === settingsLib.PROVIDER_TYPES.BUILTIN_AI && !(NS.builtinAI && NS.builtinAI.isAvailable())) {
+              if (message.clientHasBuiltinAI) {
+                await switchActiveProvider(cand.id);
+                try { port.postMessage({ type: 'delegateBuiltinAI', batchId, providerId: cand.id }); } catch (e) { /* ignore */ }
+                finished = true;
+                break;
+              }
+              const msg = '当前环境不支持 BuiltinAI';
+              setProviderHealth(cand.id, { status: 'failed', error: msg });
+              errors.push(`${cand.name}: ${msg}`);
+              continue;
+            }
+
+            try {
+              if (cand.type === settingsLib.PROVIDER_TYPES.OPENAI) {
+                const result = await apiClient.translateBatch(settings, items, {
+                  provider: cand,
+                  onDelta,
+                  onReasoning,
+                  signal: abortController.signal,
+                  timeoutMs: cand.timeoutMs || settings.timeoutMs
+                });
+                if (progressTimer) clearTimeout(progressTimer);
+                postProgress();
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                  try { port.postMessage({ type: 'providerSwitched', batchId, providerId: cand.id, providerName: cand.name }); } catch (e) { /* ignore */ }
+                }
+                try {
+                  port.postMessage({ type: 'done', batchId, fullText: result.fullText || '' });
+                } catch (e) { /* ignore */ }
+              } else {
+                const result = await apiClient.translateBatch(settings, items, {
+                  provider: cand,
+                  signal: abortController.signal,
+                  onEntries: (entries) => {
+                    if (entries && entries.length) {
+                      sentPartial = true;
+                      try { port.postMessage({ type: 'entries', batchId, entries }); } catch (e) { /* ignore */ }
+                    }
+                  }
+                });
+                if (progressTimer) clearTimeout(progressTimer);
+                setProviderHealth(cand.id, { status: 'ok', error: '' });
+                if (i > 0) {
+                  await switchActiveProvider(cand.id);
+                  try { port.postMessage({ type: 'providerSwitched', batchId, providerId: cand.id, providerName: cand.name }); } catch (e) { /* ignore */ }
+                }
+                const fallbackEntries = [];
+                if (result && result.entries) {
+                  for (const [id, text] of result.entries) fallbackEntries.push({ id, text });
+                }
+                try {
+                  port.postMessage({
+                    type: 'done',
+                    batchId,
+                    fullText: '',
+                    structured: true,
+                    entries: fallbackEntries,
+                    missing: (result && result.missing) || []
+                  });
+                } catch (e) { /* ignore */ }
+              }
+              finished = true;
+              break;
+            } catch (err) {
+              if (progressTimer) { clearTimeout(progressTimer); progressTimer = null; }
+              progressBuffer = '';
+              if (isUserAbort(err, abortController.signal)) {
+                throw err;
+              }
+              const msg = (err && err.message) ? err.message : String(err);
+              setProviderHealth(cand.id, { status: 'failed', error: msg });
+              errors.push(`${cand.name}: ${msg}`);
+              if (sentPartial) {
+                try { port.postMessage({ type: 'resetBatch', batchId }); } catch (e) { /* ignore */ }
+              }
+            }
+          }
+
+          if (!finished) {
+            throw new Error(
+              errors.length > 1
+                ? `高优先级接口不可用，已顺延尝试但全部失败：\n${errors.join('\n')}`
+                : (errors[0] || '翻译失败')
+            );
+          }
         } catch (err) {
           if (progressTimer) clearTimeout(progressTimer);
           try {
@@ -2236,7 +3777,7 @@
               type: 'error',
               batchId,
               error: (err && err.message) ? err.message : String(err),
-              code: (err && err.code) || 'API_ERROR',
+              code: (err && err.code) || (isUserAbort(err, abortController.signal) ? 'ABORT_ERR' : 'API_ERROR'),
               status: (err && err.status) || 0
             });
           } catch (e) { /* ignore */ }
@@ -2254,48 +3795,59 @@
     });
   }
 
-  NS.messageRouter = { handleMessage, setupStreamPorts, setupOcrStreamPorts, setupFreeTranslatePorts, getSettings };
+  NS.messageRouter = {
+    handleMessage,
+    setupStreamPorts,
+    setupOcrStreamPorts,
+    setupFreeTranslatePorts,
+    getSettings,
+    redetectProviders,
+    getHealthSnapshot,
+    switchActiveProvider
+  };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
 
 
 /* ===== src/background/background-entry.js ===== */
 /**
  * MV3 Service Worker 启动逻辑（模块化源码由 tools/build.js 打包进 dist/background.js）。
+ *
+ * 关键规范：MV3 要求所有 Chrome 事件监听器必须在顶层同步注册（不能放在 await 之后），
+ * 否则 Service Worker 被唤醒派发首次右键点击/消息时监听器尚未挂载，导致第一次点击无响应。
  */
 (function () {
   'use strict';
   const NS = self.AITranslatorExt;
 
-  async function boot() {
-    try {
-      await NS.cacheStore.init();
-    } catch (err) {
-      NS.logger.warn('IndexedDB init failed', err);
+  // 1. 同步注册所有运行时与菜单事件监听器
+  NS.messageRouter.setupStreamPorts();
+  NS.messageRouter.setupOcrStreamPorts();
+  NS.messageRouter.setupFreeTranslatePorts();
+
+  self.chrome.runtime.onInstalled.addListener(() => {
+    NS.contextMenus.createMenus(true);
+  });
+
+  self.chrome.runtime.onStartup.addListener(() => {
+    NS.contextMenus.createMenus(true);
+    // 浏览器启动时从最高优先级（#1）开始重新检测，恢复上线的高优先级服务
+    if (NS.messageRouter && typeof NS.messageRouter.redetectProviders === 'function') {
+      NS.messageRouter.redetectProviders({ timeoutMs: 6000 }).catch(() => {});
     }
+  });
 
-    NS.contextMenus.createMenus();
-    NS.messageRouter.setupStreamPorts();
-    NS.messageRouter.setupOcrStreamPorts();
-    NS.messageRouter.setupFreeTranslatePorts();
+  self.chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    return NS.messageRouter.handleMessage(message, sender, sendResponse);
+  });
 
-    self.chrome.runtime.onInstalled.addListener(() => {
-      NS.contextMenus.createMenus();
-    });
+  self.chrome.contextMenus.onClicked.addListener((info, tab) => {
+    NS.contextMenus.handleContextClick(info, tab);
+  });
 
-    self.chrome.runtime.onStartup.addListener(() => {
-      NS.contextMenus.createMenus();
-    });
+  // 2. 异步预热 IndexedDB（cacheStore 内部操作均自带懒等待 db()，不阻塞事件接收）
+  NS.cacheStore.init().catch((err) => {
+    NS.logger.warn('IndexedDB init failed', err);
+  });
 
-    self.chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      return NS.messageRouter.handleMessage(message, sender, sendResponse);
-    });
-
-    self.chrome.contextMenus.onClicked.addListener((info, tab) => {
-      NS.contextMenus.handleContextClick(info, tab);
-    });
-
-    NS.logger.log('background service worker ready');
-  }
-
-  boot();
+  NS.logger.log('background service worker ready');
 })();

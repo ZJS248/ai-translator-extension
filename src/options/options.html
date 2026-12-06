@@ -10,77 +10,149 @@
     <header>
       <h1>网页 AI 翻译助手设置</h1>
       <div class="actions">
-        <button id="test" class="secondary">测试 API 连接</button>
-        <button id="save" class="primary">保存设置</button>
+        <button id="test" class="secondary">测试当前配置</button>
+        <button id="save" class="primary">保存全部设置</button>
       </div>
     </header>
 
     <div id="status" class="status hidden"></div>
 
     <section>
-      <h2>API</h2>
-      <div class="grid">
-        <label>Base URL
-          <input id="baseUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
-          <small>OpenAI-compatible 地址，例如 http://127.0.0.1:11434/v1 或 https://api.openai.com/v1</small>
-        </label>
-        <label>API Key
-          <input id="apiKey" type="password" autocomplete="off" placeholder="可选，本地模型可留空">
-          <small>仅保存在 chrome.storage.local，只在 background 中使用，网页读不到。</small>
-        </label>
-        <label>Model
-          <input id="model" type="text" spellcheck="false" placeholder="qwen3.5:9b">
-        </label>
-        <label>Vision / OCR Model
-          <input id="visionModel" type="text" spellcheck="false" placeholder="留空则使用上面的 Model">
-          <small>图片文字翻译使用多模态能力；模型需支持 image_url 输入。</small>
-        </label>
+      <div class="section-head">
+        <div>
+          <h2>翻译服务配置</h2>
+          <small>上下拖动左侧卡片可调整优先级（#1 最高），高优先级接口不可用时自动顺延；点击「重新检测」从最高优先级依次检测直到可用。</small>
+        </div>
+        <div class="head-btns">
+          <button id="redetectProviders" class="secondary small-btn" title="从最高优先级（#1）依次重新检测直到找到可用服务">🔄 重新检测</button>
+          <button id="addProvider" class="primary small-btn">+ 添加 OpenAI 接口</button>
+        </div>
+      </div>
+
+      <div class="provider-layout">
+        <aside class="provider-sidebar">
+          <div id="providerList" class="provider-list"></div>
+        </aside>
+
+        <div class="provider-editor">
+          <div class="editor-head">
+            <div class="editor-title-wrap">
+              <h3 id="editorTitle">接口配置</h3>
+              <span id="editorBadge" class="badge"></span>
+            </div>
+            <div class="editor-actions">
+              <button id="setActiveProvider" class="secondary small-btn">设为当前服务</button>
+              <button id="testProvider" class="secondary small-btn">测试连接</button>
+              <button id="duplicateProvider" class="small-btn">复制</button>
+              <button id="deleteProvider" class="danger small-btn">删除</button>
+            </div>
+          </div>
+
+          <div id="panelOpenAI">
+            <div class="grid">
+              <label>接口名称
+                <input id="pName" type="text" spellcheck="false" placeholder="例如 DeepSeek / 本地 Qwen">
+              </label>
+              <label>Base URL
+                <input id="baseUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:11434/v1">
+                <small>OpenAI-compatible 地址，如 http://127.0.0.1:11434/v1 或 https://api.openai.com/v1</small>
+              </label>
+              <label>API Key
+                <input id="apiKey" type="password" autocomplete="off" placeholder="可选，本地模型可留空">
+                <small>仅保存在 chrome.storage.local，只在 background 使用，网页读不到。</small>
+              </label>
+              <label>Model
+                <input id="model" type="text" spellcheck="false" placeholder="qwen3.5:9b">
+              </label>
+              <label>Vision / OCR Model
+                <input id="visionModel" type="text" spellcheck="false" placeholder="留空则使用上面的 Model">
+                <small>图片文字翻译使用多模态能力；模型需支持 image_url 输入。</small>
+              </label>
+              <label>请求超时（毫秒）
+                <input id="pTimeoutMs" type="number" min="5000" max="900000" step="1000">
+              </label>
+              <label>Temperature
+                <input id="temperature" type="number" min="0" max="2" step="0.1">
+              </label>
+              <label>Max Tokens
+                <input id="maxTokens" type="number" min="1" step="1">
+              </label>
+              <label>模型思考（Thinking）
+                <select id="thinkingMode">
+                  <optgroup label="关闭思考 —— 不输出思维链，翻译更快">
+                    <option value="off_auto">关闭 · 自动识别厂商（推荐）</option>
+                    <option value="off_enable_thinking">关闭 · Qwen / vLLM / SGLang</option>
+                    <option value="off_thinking">关闭 · GLM / Kimi</option>
+                    <option value="off_chat_template_kwargs">关闭 · llama.cpp server</option>
+                    <option value="off_reasoning_effort">关闭 · OpenAI o 系 / GPT-5 / Gemini</option>
+                    <option value="off_none">关闭 · 不发任何参数（交给服务端默认）</option>
+                  </optgroup>
+                  <optgroup label="允许思考 —— 先推理再翻译，更慢但可能更准">
+                    <option value="on_auto">允许 · 自动识别厂商</option>
+                    <option value="on_enable_thinking">允许 · Qwen / vLLM / SGLang</option>
+                    <option value="on_thinking">允许 · GLM / Kimi</option>
+                    <option value="on_chat_template_kwargs">允许 · llama.cpp server</option>
+                    <option value="on_reasoning_effort">允许 · OpenAI o 系 / GPT-5 / Gemini</option>
+                  </optgroup>
+                </select>
+              </label>
+              <label>Streaming
+                <select id="streaming">
+                  <option value="true">开启（SSE 实时替换）</option>
+                  <option value="false">关闭（整批返回）</option>
+                </select>
+              </label>
+            </div>
+            <p id="thinkingPreview" class="hint">填写模型名后，这里会显示当前组合实际发送的参数。</p>
+            <label class="block">System Prompt
+              <textarea id="systemPrompt" rows="5" placeholder="留空使用内置翻译 Prompt。自定义内容会追加强制 JSONL 输出格式。"></textarea>
+            </label>
+          </div>
+
+          <div id="panelBuiltinAI" class="hidden">
+            <div class="info-card">
+              <div class="info-title">浏览器内置翻译（BuiltinAI）</div>
+              <p>直接调用 Chrome 浏览器内置的端侧翻译 API（Translator &amp; LanguageDetector），无需外部接口与密钥，响应快、支持离线模型。</p>
+              <div id="builtinStatus" class="builtin-status">正在检测当前浏览器支持状态…</div>
+              <p class="hint">注：图片 OCR 翻译仍会自动选用你配置的 OpenAI 多模态接口。</p>
+            </div>
+          </div>
+
+          <div id="panelGoogle" class="hidden">
+            <div class="info-card">
+              <div class="info-title">网络 · Google 翻译</div>
+              <p>使用 Google Translate 公开接口进行快速批量翻译，免配置开箱即用，适合评论区等大批量短文本场景。</p>
+            </div>
+            <div class="grid top-gap">
+              <label>自定义接口地址（可选）
+                <input id="gBaseUrl" type="text" spellcheck="false" placeholder="https://translate.googleapis.com/translate_a/single">
+              </label>
+              <label>请求超时（毫秒）
+                <input id="gTimeoutMs" type="number" min="5000" max="900000" step="1000">
+              </label>
+            </div>
+          </div>
+
+          <div id="panelMicrosoft" class="hidden">
+            <div class="info-card">
+              <div class="info-title">网络 · Microsoft 翻译</div>
+              <p>使用 Microsoft Edge 原生批量翻译接口，单次请求可同时翻译多段文本且自动处理鉴权降级，速度快、稳定性高。</p>
+            </div>
+            <div class="grid top-gap">
+              <label>自定义接口地址（可选）
+                <input id="mBaseUrl" type="text" spellcheck="false" placeholder="https://edge.microsoft.com/translate/translatetext">
+              </label>
+              <label>请求超时（毫秒）
+                <input id="mTimeoutMs" type="number" min="5000" max="900000" step="1000">
+              </label>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
     <section>
-      <h2>Generation</h2>
-      <div class="grid">
-        <label>Temperature
-          <input id="temperature" type="number" min="0" max="2" step="0.1">
-        </label>
-        <label>Max Tokens
-          <input id="maxTokens" type="number" min="1" step="1">
-        </label>
-        <label>模型思考（Thinking）
-          <select id="thinkingMode">
-            <optgroup label="关闭思考 —— 不输出思维链，翻译更快">
-              <option value="off_auto">关闭 · 自动识别厂商（推荐）</option>
-              <option value="off_enable_thinking">关闭 · Qwen / vLLM / SGLang</option>
-              <option value="off_thinking">关闭 · GLM / Kimi</option>
-              <option value="off_chat_template_kwargs">关闭 · llama.cpp server</option>
-              <option value="off_reasoning_effort">关闭 · OpenAI o 系 / GPT-5</option>
-              <option value="off_none">关闭 · 不发任何参数（交给服务端默认）</option>
-            </optgroup>
-            <optgroup label="允许思考 —— 先推理再翻译，更慢但可能更准">
-              <option value="on_auto">允许 · 自动识别厂商</option>
-              <option value="on_enable_thinking">允许 · Qwen / vLLM / SGLang</option>
-              <option value="on_thinking">允许 · GLM / Kimi</option>
-              <option value="on_chat_template_kwargs">允许 · llama.cpp server</option>
-              <option value="on_reasoning_effort">允许 · OpenAI o 系 / GPT-5</option>
-            </optgroup>
-          </select>
-        </label>
-        <p id="thinkingPreview" class="hint">填写模型名后，这里会显示当前组合实际发送的参数。</p>
-        <label>Streaming
-          <select id="streaming">
-            <option value="true">开启（SSE 实时替换）</option>
-            <option value="false">关闭（整批返回）</option>
-          </select>
-        </label>
-      </div>
-      <label class="block">System Prompt
-        <textarea id="systemPrompt" rows="6" placeholder="留空使用内置翻译 Prompt。自定义内容会追加强制 JSONL 输出格式。"></textarea>
-      </label>
-    </section>
-
-    <section>
-      <h2>Translation</h2>
+      <h2>Translation（全局参数）</h2>
       <div class="grid">
         <label>目标语言
           <input id="targetLanguage" type="text" placeholder="简体中文">
@@ -90,13 +162,10 @@
         </label>
         <label>最大并发数
           <input id="maxConcurrency" type="number" min="1" max="8" step="1">
-          <small>默认 2~4。并发过高会打爆本地模型。</small>
+          <small>OpenAI 默认 2~4（过高会打爆本地模型）；Google/Microsoft 自动按需提速。</small>
         </label>
         <label>单次请求最大文本长度（字符）
           <input id="maxTextLength" type="number" min="200" max="100000" step="100">
-        </label>
-        <label>请求超时（毫秒）
-          <input id="timeoutMs" type="number" min="5000" max="900000" step="1000">
         </label>
       </div>
     </section>
@@ -104,6 +173,12 @@
     <section>
       <h2>Behavior</h2>
       <div class="grid">
+        <label>高优先级不可用时自动顺延
+          <select id="autoFallback">
+            <option value="true">开启（按优先级顺延到下一可用接口，推荐）</option>
+            <option value="false">关闭（仅使用当前选中的接口）</option>
+          </select>
+        </label>
         <label>自动翻译新增内容
           <select id="autoTranslateNew">
             <option value="true">开启（页面加载后自动翻译可见新内容）</option>
@@ -172,6 +247,8 @@
   <script src="../utils/hash.js"></script>
   <script src="../utils/logger.js"></script>
   <script src="../storage/defaults.js"></script>
+  <script src="../translation/lang-codes.js"></script>
+  <script src="../translation/builtin-ai.js"></script>
   <script src="../translation/prompts.js"></script>
   <script src="../translation/api-client.js"></script>
   <script src="options.js"></script>

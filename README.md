@@ -1,20 +1,23 @@
 # 网页 AI 翻译助手（Chrome / Edge Manifest V3）
 
-一个不依赖固定云服务的网页 AI 翻译扩展。它调用用户本地或自定义的 **OpenAI-compatible** Chat Completions API，对任意网页做 **DOM 文本节点级翻译**，支持流式输出、动态 DOM（YouTube / Reddit / X / Discord / SPA / 无限滚动）、IndexedDB 翻译缓存、原文/译文切换与图片 OCR 翻译入口。
+一个支持多翻译引擎的网页 AI 翻译扩展。支持自定义多个 **OpenAI-compatible**（含 Ollama / llama.cpp / vLLM / DeepSeek / OpenAI / Gemini OpenAI 兼容接口）配置，并内置 **BuiltinAI（浏览器端侧） / Google / Microsoft** 3 个开箱即用服务。支持优先级拖拽排序与失败自动顺延、DOM 文本节点级翻译、原文换行与缩进还原、SSE 流式输出、动态 DOM（YouTube / Reddit / X / GitHub / SPA / 无限滚动）、IndexedDB 翻译缓存、原文/译文切换与图片 OCR 翻译。
 
 ---
 
 ## 1. 功能一览
 
+- **多翻译服务与优先级顺延**：支持添加/复制多个 OpenAI-compatible 接口，内置 **BuiltinAI / Google / Microsoft** 3 个服务；左侧卡片上下拖拽调整优先级（`#1` 最高），高优先级不可用时自动顺延，并支持一键「重新检测」恢复高优先级服务
 - 右键菜单：翻译当前网页 / 翻译选中文本 / 查看原文·恢复译文 / 翻译图片文字 / 翻译视频画面文字
 - 文本节点级翻译：不读取 `innerText` 后整体重写，不执行 `innerHTML` 全量替换，只修改 `Text.nodeValue`
-- 保护 `script/style/noscript/textarea/input/code/pre/SVG/隐藏元素/URL/邮箱/纯数字` 等
+- **原文格式还原**：整页翻译与选区翻译均按原始换行符（`\n` / `\r\n`）、空行及每行首尾缩进拆段翻译并由扩展拼回；选区右键优先读取页面实时 `window.getSelection()`，避免 Chrome/Edge 右键菜单压缩换行
+- 站点内置规则（`site-rules.js`）：针对 YouTube / YouTube Live Chat / X / GitHub / Wikipedia 限定扫描根并排除播放器、导航栏、操作按钮、用户名、时间戳等非正文区域
+- 保护 `script/style/noscript/textarea/input/code/pre/SVG/隐藏元素/URL/邮箱/纯数字/版本号/纯目标语` 等（纯文本文档 `<pre>` 自动参与翻译）
 - 保护链接、按钮、图片、视频、React/Vue 事件与站点自身动态更新机制
-- 10,000+ 文本节点分片扫描（`TreeWalker + requestIdleCallback`）
-- 相邻文本合并批处理：`batch size + 字符上限 + 2~4 并发 Worker Pool + 指数退避重试`
-- SSE 流式翻译：UTF-8 跨 chunk、半行缓存、`[DONE]`、逐节点实时更新
+- 10,000+ 文本节点分片扫描（`TreeWalker` 子树剪枝 + `requestIdleCallback`）+ 视口外懒翻译（`IntersectionObserver`）+ SPA 路由跳转自动重置
+- 相邻文本合并批处理 + 同批原文去重：`batch size + 字符上限 + 并发 Worker Pool + 指数退避重试`
+- SSE 流式翻译：UTF-8 跨 chunk、半行缓存、`[DONE]`、逐节点实时更新与思维链（`reasoning_content`）预览
 - JSON Lines 稳定映射：每个批次 `{"id":"节点ID","text":"原文"}` -> `{"id":"节点ID","text":"译文"}`
-- `原文 -> 译文` 缓存：IndexedDB，保存 page URL / domain / language / model / hash / node fingerprint / timestamp
+- `原文 -> 译文` 缓存：IndexedDB，保存 page URL / domain / language / model / hash / node fingerprint / timestamp；支持单页「清缓存重译」
 - 同页重开直接恢复缓存；页面部分变化只翻译新增/变化节点
 - `MutationObserver`（debounce + maxWait + 去重 + 自身修改防循环）
 - 隐藏内容（`display:none` / 折叠评论 / 未打开 modal）默认不翻译，显示后自动进入队列
@@ -37,24 +40,27 @@ src/
     ocr-service.js            图片 fetch / capture / OCR 任务窗口
   content/                    内容脚本
     content-script.js         消息入口
-    content-controller.js     扫描/队列/缓存/DOM 渲染/选区浮层总控
-    page-scanner.js           分片 TreeWalker
+    content-controller.js     扫描/队列/缓存/格式还原/DOM 渲染/选区浮层总控
+    site-rules.js             站点内置规则（YouTube / X / GitHub / Wikipedia）
+    page-scanner.js           分片 TreeWalker（元素级子树剪枝）
     mutation-watcher.js       MutationObserver debounce/去重
     visibility-watcher.js     隐藏节点轮询
     image-capture.js          img/video canvas 捕获
-  popup/                      Popup UI（含自由翻译面板：粘贴文本/图片）
-  options/                    设置页
+  popup/                      Popup UI（服务切换/重新检测/队列明细/自由翻译面板）
+  options/                    设置页（多服务拖拽排序/优先级/Thinking 预览）
   ocr/                        图片 OCR 结果窗口（流式预览 / 原文开关）
   storage/
-    defaults.js               默认设置与清洗
+    defaults.js               多服务默认设置与清洗
     idb.js                    IndexedDB Promise 封装 + 迁移
     cache-store.js            页面缓存读写/清除
   translation/
+    lang-codes.js             多引擎语种代码映射与快速语种检测
+    builtin-ai.js             浏览器内置 Translator / LanguageDetector 封装
     prompts.js                JSONL 翻译 Prompt
     output-parser.js          JSONL/JSON 流式解析
     priority-queue.js         小顶堆
     task-queue.js             并发队列 + 指数退避
-    api-client.js             OpenAI-compatible API Client（仅 background 使用）
+    api-client.js             统一翻译客户端（OpenAI / Google / Microsoft / BuiltinAI）
   utils/                      hash / logger / DOM 过滤与指纹
 tools/
   build.js                    生成 dist/background.js
@@ -116,11 +122,13 @@ OLLAMA_HOST=127.0.0.1:11434 ollama serve
 - API Key：可留空
 - Model：按 LM Studio 已加载模型填写，例如 `qwen2.5-7b-instruct`
 
-#### vLLM / text-generation-webui / LocalAI / One API / DeepSeek / OpenAI
+#### vLLM / llama.cpp / One API / DeepSeek / OpenAI / Gemini
 
-- 只需要服务端提供 `/v1/chat/completions`。
-- 远程服务示例：`https://api.openai.com/v1`，API Key 填服务商密钥。
-- Base URL 如果本身以 `/chat/completions` 结尾，也会被直接识别。
+- 只需要服务端提供 `/v1/chat/completions`（或以 `/chat/completions` 结尾的完整路径）。
+- 远程服务示例：
+  - OpenAI：`https://api.openai.com/v1`
+  - Gemini OpenAI 兼容端点：`https://generativelanguage.googleapis.com/v1beta/openai`（模型名如 `gemini-2.5-flash` / `gemini-3.5-flash`，自动识别并发送 `reasoning_effort`）
+- 内置 **BuiltinAI / Google / Microsoft** 服务无需配置 API Key，可在左侧卡片列表拖拽调整与自定义 OpenAI 接口的相对优先级。
 
 ### 4.2 关键设置
 
@@ -136,6 +144,7 @@ OLLAMA_HOST=127.0.0.1:11434 ollama serve
 | 最大并发数 | 2 | 2~4 推荐，避免打爆本地模型 |
 | 单次请求最大文本长度 | 6000 | 按字符计，批次总字符不得超过 |
 | 请求超时 | 120s | 本地大模型可调大 |
+| 高优先级不可用时自动顺延 | 开 | 当前接口失败时按 `#1 -> #N` 自动切换至下一可用服务 |
 | 自动翻译新增内容 | 关 | 开启后页面加载即自动翻译可见新内容 |
 | 自动翻译动态 DOM | 开 | 用户开始翻译后，新插入/展开的节点自动进队列 |
 | 默认显示 | 译文 | 有缓存时打开页面直接显示译文 |
@@ -144,14 +153,17 @@ OLLAMA_HOST=127.0.0.1:11434 ollama serve
 
 ### 4.3 Thinking / Reasoning 规则
 
-- **关闭或选择 `none`**：绝不发送 reasoning 参数。
-- **`auto`**：
-  - `o1/o3/o4/gpt-5` -> `reasoning_effort`
-  - `qwen/qwq` -> `enable_thinking`
-  - `glm/kimi/thinking/reasoner` -> `thinking`
+设置页提供「关闭思考」与「允许思考」两大类选项，并实时预览实际发送的请求体参数：
+
+- **选择 `none`（不发任何参数）**：交给服务端默认行为。
+- **`auto`（自动识别厂商，推荐）**：
+  - `o1 / o3 / o4 / gpt-5 / gemini` -> `reasoning_effort`（Gemini 关闭时发 `"none"`，GPT-5 关闭时发 `"minimal"`，o 系关闭时发 `"low"`；开启时发 `"medium"`）
+  - `qwen / qwq` -> `enable_thinking`（关闭显式发 `false`，开启发 `true`）
+  - `glm / kimi / thinking / reasoner / deepseek-r1` -> `thinking`（`{"type":"disabled"|"enabled"}`）
   - 未知模型 -> **不发送任何参数**（稳定性优先）
-- **显式选择**：`reasoning_effort` / `enable_thinking` / `thinking`。
-- 对 `reasoning_effort` 模型，客户端自动使用 `max_completion_tokens` 并省略 `temperature`，避免 o 系列 400 错误。
+- **显式选择**：`enable_thinking`（Qwen / vLLM / SGLang）、`thinking`（GLM / Kimi）、`chat_template_kwargs`（llama.cpp server）、`reasoning_effort`（OpenAI o 系 / GPT-5 / Gemini）。
+- 仅对 OpenAI o 系 / GPT-5 推理模型自动使用 `max_completion_tokens` 并省略 `temperature`；Gemini 等兼容端点保留 `max_tokens` 与 `temperature`。
+- 连通性测试（`testConnection`）预留 `256` tokens，避免默认思考的模型耗尽测试预算导致空响应。
 - 模型如果仍不支持所选参数，API 错误会原样显示在 Popup / 设置页 / 选区浮层，不会静默失败。
 
 ### 4.4 System Prompt
@@ -174,8 +186,10 @@ OLLAMA_HOST=127.0.0.1:11434 ollama serve
 
 ### 5.2 Popup
 
+- **服务切换与重新检测**：顶部下拉框直接切换当前翻译服务，点击「重新检测」按 `#1 -> #N` 优先级探测并切回最高可用服务
 - 显示：已检测 / 已翻译 / 待翻译 / 失败 / 隐藏、状态（Idle/Scanning/Translating/Completed/Error）、缓存命中
-- 按钮：翻译当前网页、显示原文、显示译文、停止翻译、设置
+- **队列明细**：点击队列状态行可展开查看进行中 / 等待中批次的条数、字符数与原文预览
+- 按钮：翻译当前网页、显示原文、显示译文、停止翻译、清缓存重译、设置
 - **「✍️ 自由翻译」面板**（页面操作区下方）：
 
   - 在输入框粘贴/输入任意文本，点「翻译」——流式输出译文；

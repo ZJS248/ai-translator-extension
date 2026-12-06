@@ -1,9 +1,9 @@
 /**
- * MutationObserver：debounce + throttle + 去重。
+ * MutationObserver：debounce + throttle + 去重 + 排除区域早剪枝。
  *
  * 防循环设计：
  * 1. 控制器把每个已处理的 Text Node 放入 WeakMap，插入/修改时先查记录。
- * 2. 写入 nodeValue 时控制器设置 _applyingGuard，并把 record.expectedText 更新为写入值。
+ * 2. 写入 nodeValue 时控制器设置 record.expectedText 为写入值。
  * 3. 回调到达后，节点若与 expectedText 一致则忽略；站点自身修改才会进入变更处理。
  */
 (function (root) {
@@ -14,8 +14,9 @@
     constructor(options) {
       this.onMutations = options.onMutations || (() => {});
       this.onRoots = options.onRoots || (() => {});
-      this.debounceMs = Number(options.debounceMs) || 350;
-      this.maxWaitMs = Number(options.maxWaitMs) || 1500;
+      this.shouldIgnoreNode = options.shouldIgnoreNode || null;
+      this.debounceMs = Number(options.debounceMs) || 180;
+      this.maxWaitMs = Number(options.maxWaitMs) || 600;
       this.observer = null;
       this._timer = null;
       this._firstScheduled = 0;
@@ -47,22 +48,48 @@
       this._roots.clear();
     }
 
+    _isIgnored(node) {
+      if (!node) return true;
+      const el = node.nodeType === 1 ? node : node.parentElement;
+      if (el && typeof el.closest === 'function') {
+        try {
+          if (el.closest('[data-ai-translator-overlay]')) return true;
+        } catch (e) { /* ignore */ }
+      }
+      if (this.shouldIgnoreNode) {
+        try {
+          if (this.shouldIgnoreNode(node)) return true;
+        } catch (e) { /* ignore */ }
+      }
+      return false;
+    }
+
     _onMutations(mutations) {
+      let addedAny = false;
       for (const mutation of mutations) {
+        if (this._isIgnored(mutation.target)) continue;
         if (mutation.type === 'childList') {
           for (const added of mutation.addedNodes) {
+            if (this._isIgnored(added)) continue;
             if (added.nodeType === 3) {
-              this._textNodes.add(added);
+              if (added.nodeValue && added.nodeValue.trim()) {
+                this._textNodes.add(added);
+                addedAny = true;
+              }
             } else if (added.nodeType === 1) {
               this._roots.add(added);
+              addedAny = true;
             }
           }
         } else if (mutation.type === 'characterData') {
           const target = mutation.target;
-          if (target && target.nodeType === 3) this._textNodes.add(target);
+          if (target && target.nodeType === 3) {
+            this._textNodes.add(target);
+            addedAny = true;
+          }
         }
       }
-      this._schedule();
+      if (addedAny) this._schedule();
     }
 
     _schedule() {
@@ -70,7 +97,7 @@
       if (!this._timer) this._firstScheduled = now;
       if (this._timer) clearTimeout(this._timer);
       const elapsed = now - this._firstScheduled;
-      const delay = Math.max(80, this.debounceMs - elapsed);
+      const delay = Math.max(50, this.debounceMs - elapsed);
       this._timer = setTimeout(() => this._flush(), this.maxWaitMs ? Math.min(delay, this.maxWaitMs) : delay);
     }
 

@@ -52,6 +52,89 @@
     return out;
   }
 
+  /**
+   * 按原始换行符和每行前后空白（缩进、行尾空格、空行）拆分文本，
+   * 只把每行核心内容作为待翻译片段，拼回时由扩展严格还原原始格式。
+   */
+  function buildFormatLayout(text, maxLength) {
+    const raw = String(text || '');
+    const layout = [];
+    const parts = [];
+    const tokens = raw.split(/(\r?\n)/);
+
+    for (let i = 0; i < tokens.length; i += 1) {
+      const seg = tokens[i];
+      if (!seg) continue;
+      if (seg === '\n' || seg === '\r\n') {
+        layout.push({ type: 'literal', text: seg });
+        continue;
+      }
+      if (!seg.trim()) {
+        layout.push({ type: 'literal', text: seg });
+        continue;
+      }
+      const m = seg.match(/^(\s*)([\s\S]*?)(\s*)$/);
+      const leading = m ? m[1] : '';
+      const core = m ? m[2] : seg;
+      const trailing = m ? m[3] : '';
+      if (leading) layout.push({ type: 'literal', text: leading });
+
+      const chunks = splitLongText(core, maxLength);
+      for (const chunk of chunks) {
+        const cm = chunk.match(/^(\s*)([\s\S]*?)(\s*)$/);
+        const cLead = cm ? cm[1] : '';
+        const cCore = cm ? cm[2] : chunk;
+        const cTrail = cm ? cm[3] : '';
+        if (cLead) layout.push({ type: 'literal', text: cLead });
+        if (cCore) {
+          const partIndex = parts.length;
+          parts.push(cCore);
+          layout.push({ type: 'part', partIndex });
+        }
+        if (cTrail) layout.push({ type: 'literal', text: cTrail });
+      }
+
+      if (trailing) layout.push({ type: 'literal', text: trailing });
+    }
+
+    return { layout, parts };
+  }
+
+  /**
+   * 按 buildFormatLayout 生成的结构拼回译文，完整还原换行与缩进。
+   * stopAtMissing=true 时用于流式渲染，遇到未就绪片段即停止，避免提前输出孤立空白。
+   */
+  function assembleLayout(layout, getPartText, options) {
+    options = options || {};
+    const stopAtMissing = !!options.stopAtMissing;
+    let out = '';
+    let pendingLiteral = '';
+    let complete = true;
+    let hasPart = false;
+
+    for (const seg of layout || []) {
+      if (seg.type === 'literal') {
+        pendingLiteral += seg.text;
+        continue;
+      }
+      const raw = getPartText(seg.partIndex);
+      const valid = raw !== undefined && raw !== null && String(raw).trim().length > 0;
+      if (!valid) {
+        complete = false;
+        if (stopAtMissing) break;
+        continue;
+      }
+      hasPart = true;
+      out += pendingLiteral + String(raw).trim();
+      pendingLiteral = '';
+    }
+
+    if (complete && hasPart) {
+      out += pendingLiteral;
+    }
+    return { text: out, complete: complete && hasPart };
+  }
+
   function isAbortError(err) {
     return !!(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
   }
@@ -64,6 +147,7 @@
       this.pageTitle = (root.document && root.document.title) || '';
 
       this.publicSettings = null;
+      this.siteRule = NS.siteRules ? NS.siteRules.getRuleForUrl(this.pageUrl) : null;
       this.queue = null;
       this.queueStarted = false;
 
@@ -73,16 +157,20 @@
       this.initialScanStarted = false;
       this.lastError = '';
 
-      this.stats = { detected: 0, translated: 0, pending: 0, failed: 0, hidden: 0, cacheHits: 0 };
+      this.stats = { detected: 0, translated: 0, pending: 0, failed: 0, hidden: 0, cacheHits: 0, needVisible: 0 };
+      // "已检测"去重：页面所有文本节点（含中文/隐藏/无需翻译），同一节点多次扫描只计一次。
+      this._detectedNodes = new WeakSet();
 
       this.nodeRecords = new WeakMap();
       this.recordsById = new Map();
       this.hashCache = new Map();
       this.fingerprintCache = new Map();
+      this.memoryCache = new Map();
       this.itemsById = new Map();
       this.pendingItems = [];
       this.inflightTasks = new Map();
       this.knownOriginalHashes = new Set();
+      this._scanVisCache = null;
 
       this.recordCounter = 0;
       this.itemCounter = 0;
@@ -103,7 +191,15 @@
       this.selectionOverlay = null;
       this.selectionAbort = null;
       this.lazyWatcher = null;   // 视口懒翻译观察器
-      this.lazyPending = new Map(); // el -> record，等待滚动接近后入队
+      this.lazyPending = new Map(); // el -> Set<record>，等待滚动接近后入队
+
+      // ---- SPA 导航 ----
+      this.lastNavUrl = root.location.href;   // 上次感知到的 URL
+      this._navHooked = false;                // history patch / 事件监听只装一次
+      this._navHandling = false;              // 导航重置串行锁
+      this._navPending = false;
+      this._navRescanTimer = null;            // 导航后的补偿扫描定时器
+      this._replacedAt = new WeakMap();       // node -> lastMs：站点反复重置节点的节流记录
     }
 
     /* ------------------------------------------------------------------ */
@@ -112,12 +208,13 @@
     async init() {
       try {
         const resp = await this._send({ type: 'settings.getPublic' });
-        this.publicSettings = settingsLib.sanitize(resp && resp.settings ? resp.settings : {});
+        this.publicSettings = settingsLib.sanitizePublic(resp && resp.settings ? resp.settings : {});
       } catch (err) {
-        this.publicSettings = settingsLib.sanitize({});
+        this.publicSettings = settingsLib.sanitizePublic({});
         logger.warn('读取公开设置失败，使用默认值', err);
       }
       logger.setDebug(this.publicSettings.debug);
+      this.siteRule = NS.siteRules ? NS.siteRules.getRuleForUrl(this.pageUrl) : null;
       this.viewMode = this.publicSettings.defaultView === 'original' ? 'original' : 'translated';
 
       this._createQueue();
@@ -133,13 +230,208 @@
       if (this.sessionActive) this.queue.start();
 
       this._scheduleInitialScan();
+      this._setupNavDetection();
       this._notifyState(true);
     }
 
+    /* ------------------------------------------------------------------ */
+    /* SPA 导航检测：页内跳转（pushState/popstate/hashchange）             */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * 挂接导航检测：
+     * 1) patch history.pushState / replaceState —— SPA 用它做客户端路由，原生事件不会触发；
+     * 2) 监听 popstate / hashchange / pageshow —— 前进后退与 hash 路由。
+     * 检测到 URL 变化后走 _handlePageNavigation() 完整重置。
+     */
+    _setupNavDetection() {
+      if (this._navHooked) return;
+      this._navHooked = true;
+      const self = this;
+      const detect = () => self._checkNavigation();
+      try {
+        const hist = root.history;
+        if (hist) {
+          for (const name of ['pushState', 'replaceState']) {
+            const orig = hist[name];
+            if (typeof orig !== 'function') continue;
+            hist[name] = function (...args) {
+              const ret = orig.apply(this, args);
+              // 微任务后再检测：确保 location.href 已更新
+              Promise.resolve().then(detect);
+              return ret;
+            };
+          }
+        }
+      } catch (e) { /* 私有/隔离环境可能禁止改写 history，忽略 */ }
+      if (root.addEventListener) {
+        root.addEventListener('popstate', detect);
+        root.addEventListener('hashchange', detect);
+        root.addEventListener('pageshow', detect);
+      }
+      // 兜底轮询：某些站点用 location 赋值或 service worker 重定向，事件监听不到。
+      // 300ms 间隔做字符串比较，开销可忽略。
+      if (typeof root.setInterval === 'function') {
+        root.setInterval(() => {
+          const href = root.location ? root.location.href : '';
+          if (href && href !== self.lastNavUrl) self._checkNavigation();
+        }, 300);
+      }
+    }
+
+    _checkNavigation() {
+      const href = root.location ? root.location.href : '';
+      if (!href || href === this.lastNavUrl) return;
+      this.lastNavUrl = href;
+      // 串行化：导航处理是异步的，快速连续跳转时不并发交错
+      if (this._navHandling) {
+        this._navPending = true;
+        return;
+      }
+      this._navHandling = true;
+      const run = async () => {
+        try {
+          await this._handlePageNavigation();
+        } finally {
+          this._navHandling = false;
+          if (this._navPending) {
+            this._navPending = false;
+            this._checkNavigation();
+          }
+        }
+      };
+      run();
+    }
+
+    /**
+     * SPA 页内跳转：完整重置页面状态后再重新扫描。
+     * 原则：宁可把当前页当"新页面"，也不让旧页面的记录/任务/缓存残留污染新页面。
+     */
+    async _handlePageNavigation() {
+      const url = root.location.href;
+      logger.log('page navigation detected:', url);
+
+      // 1. 中止一切进行中的工作
+      if (this.scanAbort) {
+        try { this.scanAbort.abort(); } catch (e) { /* ignore */ }
+        this.scanAbort = null;
+      }
+      this._abortSelection();
+      if (this.pendingFlushTimer) {
+        root.clearTimeout(this.pendingFlushTimer);
+        this.pendingFlushTimer = null;
+      }
+      if (this.dynamicRootsTimer) {
+        root.clearTimeout(this.dynamicRootsTimer);
+        this.dynamicRootsTimer = null;
+      }
+      this.dynamicRoots = [];
+
+      // 2. 停队列并清空（旧页面任务全部作废，避免"一直翻译停不下来"）
+      if (this.queue) {
+        try { await this.queue.stop(); } catch (e) { /* ignore */ }
+      }
+
+      // 3. 更新页面身份
+      this.pageKey = hash.normalizeUrl(url);
+      this.domain = hash.domainOf(url);
+      this.pageUrl = url;
+      this.pageTitle = (root.document && root.document.title) || '';
+      this.siteRule = NS.siteRules ? NS.siteRules.getRuleForUrl(url) : null;
+
+      // 4. 清空旧页面的全部运行状态
+      this.nodeRecords = new WeakMap();
+      this.recordsById = new Map();
+      this.itemsById = new Map();
+      this.pendingItems = [];
+      this.inflightTasks.clear();
+      this.hashCache = new Map();
+      this.fingerprintCache = new Map();
+      this.memoryCache = new Map();
+      this.knownOriginalHashes = new Set();
+      this._scanVisCache = null;
+      this.cacheSaveBuffer = [];
+      if (this.cacheSaveTimer) {
+        root.clearTimeout(this.cacheSaveTimer);
+        this.cacheSaveTimer = null;
+      }
+      this.lazyPending = new Map();
+      if (this.lazyWatcher) {
+        try { this.lazyWatcher.disconnect(); } catch (e) { /* ignore */ }
+        this.lazyWatcher = null;
+      }
+      if (this.visibilityWatcher) {
+        try { this.visibilityWatcher.clear(); } catch (e) { /* ignore */ }
+      }
+      this.stats = { detected: 0, translated: 0, pending: 0, failed: 0, hidden: 0, cacheHits: 0, needVisible: 0 };
+      this._detectedNodes = new WeakSet();
+      this.recordCounter = 0;
+      this.itemCounter = 0;
+      this.batchCounter = 0;
+      this.scanGeneration = 0;
+      this.initialScanStarted = false;
+      this.scanning = false;
+
+      // 5. 重新加载新页面缓存、恢复队列，再触发全页扫描
+      await this._loadCacheForPage();
+      if (this.queueStarted) {
+        if (this.sessionActive) this.queue.start();
+      } else {
+        this._createQueue();
+        if (this.sessionActive) this.queue.start();
+      }
+      this._scheduleInitialScan();
+      // 补偿扫描：SPA 跳转后新页面内容常是异步渲染（React/Vue 路由切换），
+      // 首次扫描可能扑空。延迟再扫一次，让 detected/pending 尽快反映新页面真实规模。
+      // 已有节点会被去重（nodeRecords），重复扫描开销可忽略。
+      if (this._navRescanTimer) root.clearTimeout(this._navRescanTimer);
+      this._navRescanTimer = root.setTimeout(() => {
+        this._navRescanTimer = null;
+        // 会话激活时这次也让新节点入队，避免"待翻译 0"持续到用户手动点翻译
+        this.scanPage({ source: 'nav-rescan', enqueue: this._shouldAutoEnqueue(), priorityBase: 95000 });
+      }, 800);
+      this._notifyState(true);
+      logger.log('page navigation reset done, pageKey =', this.pageKey);
+    }
+
+    _effectiveConcurrency() {
+      const s = this.publicSettings || {};
+      const base = Math.max(1, Number(s.maxConcurrency) || 2);
+      const type = s.activeProviderType || 'openai';
+      if (type === 'microsoft' || type === 'google') return Math.max(base, 4);
+      if (type === 'builtin-ai') return Math.max(base, 3);
+      return base;
+    }
+
+    _effectiveFlushDelay() {
+      const type = (this.publicSettings && this.publicSettings.activeProviderType) || 'openai';
+      return type === 'openai' ? 100 : 40;
+    }
+
+    _effectiveBatchConfig() {
+      const s = this.publicSettings || {};
+      const type = s.activeProviderType || 'openai';
+      const maxChars = Math.max(200, Number(s.maxTextLength) || 6000);
+      const maxItems = Math.max(1, Number(s.batchSize) || 40);
+      if (type === 'microsoft' || type === 'google' || type === 'builtin-ai') {
+        return {
+          maxItems: Math.min(maxItems, 25),
+          maxChars: Math.min(maxChars, 4000)
+        };
+      }
+      // OpenAI 首屏首包适当收紧，避免首屏等待过长或超长批被截断
+      if (this.batchCounter < 2) {
+        return {
+          maxItems: Math.min(maxItems, 15),
+          maxChars: Math.min(maxChars, 2500)
+        };
+      }
+      return { maxItems, maxChars };
+    }
+
     _createQueue() {
-      const s = this.publicSettings;
       this.queue = new TranslationTaskQueue({
-        concurrency: s.maxConcurrency,
+        concurrency: this._effectiveConcurrency(),
         maxRetries: 3,
         backoffBase: 600,
         executeTask: (task, signal) => this.executeBatch(task, signal),
@@ -147,7 +439,7 @@
           this.inflightTasks.delete(task.id);
           this._handleTaskMissing(task, result && result.missing ? result.missing : []);
           if (this.stats.failed === 0) this.lastError = '';
-          this._flushPendingSoon(50);
+          this._flushPendingSoon(30);
           this._notifyState();
         },
         onTaskFinalError: (task, err) => {
@@ -174,8 +466,9 @@
 
     _initWatchers() {
       this.mutationWatcher = new mutation.MutationWatcher({
-        debounceMs: 350,
-        maxWaitMs: 1400,
+        debounceMs: 180,
+        maxWaitMs: 600,
+        shouldIgnoreNode: (node) => !!(this.publicSettings && dom.findExcludedAncestor(node, this.publicSettings, this.siteRule)),
         onMutations: (textNodes) => this._handleMutatedTextNodes(textNodes),
         onRoots: (roots) => this._scanDynamicRootsSoon(roots)
       });
@@ -226,7 +519,9 @@
     _scheduleInitialScan() {
       if (this.initialScanStarted) return;
       this.initialScanStarted = true;
-      const run = () => this.scanPage({ source: 'init', enqueue: this.publicSettings.autoTranslateNew, priorityBase: 100000 });
+      // 入队策略跟随"是否会自动翻译"（自动翻译新增内容 或 会话激活），
+      // 而不是写死 autoTranslateNew —— 否则 SPA 跳转后重扫只检测不入队，待翻译恒为 0。
+      const run = () => this.scanPage({ source: 'init', enqueue: this._shouldAutoEnqueue(), priorityBase: 100000 });
       if (typeof root.requestIdleCallback === 'function') {
         root.requestIdleCallback(run, { timeout: 2500 });
       } else {
@@ -376,12 +671,27 @@
       };
     }
 
+    _getElementMetrics(element) {
+      if (!element) return { visible: false, rect: null };
+      if (this._scanVisCache && this._scanVisCache.has(element)) {
+        return this._scanVisCache.get(element);
+      }
+      const visible = dom.isNodeVisible(element);
+      let rect = null;
+      if (visible && element.getBoundingClientRect) {
+        try { rect = element.getBoundingClientRect(); } catch (e) { rect = null; }
+      }
+      const metrics = { visible, rect };
+      if (this._scanVisCache) this._scanVisCache.set(element, metrics);
+      return metrics;
+    }
+
     /* ------------------------------------------------------------------ */
     /* 扫描与节点处理                                                      */
     /* ------------------------------------------------------------------ */
     async scanPage(options) {
       options = options || {};
-      const body = root.document.body;
+      const body = root.document && root.document.body;
       if (!body) return;
       if (this.scanAbort) this.scanAbort.abort();
       const abort = new AbortController();
@@ -393,21 +703,27 @@
 
       const enqueue = options.enqueue !== undefined ? options.enqueue : this._shouldAutoEnqueue();
       const priorityBase = Number(options.priorityBase) || 0;
+      const roots = NS.siteRules ? NS.siteRules.resolveScanRoots(root.document, this.siteRule) : [body];
+      this._scanVisCache = new WeakMap();
 
       try {
-        await pageScanner.scanTextNodes(body, {
+        await pageScanner.scanTextNodes(roots, {
           settings: this.publicSettings,
-          chunkSize: options.chunkSize || 140,
+          siteRule: this.siteRule,
+          chunkSize: options.chunkSize || 200,
           timeBudget: 12,
           signal: abort.signal,
           onNode: (node) => this.processTextNode(node, { enqueue, priorityBase }),
           onBatch: () => {
-            if (enqueue) this._flushPendingSoon(120);
+            // 每个时间片结束后清空布局缓存，避免跨帧滚动后 rect 过期
+            this._scanVisCache = new WeakMap();
+            if (enqueue) this._flushPendingSoon(this._effectiveFlushDelay());
           }
         });
       } catch (err) {
         if (!isAbortError(err)) logger.warn('scan page error', err);
       } finally {
+        this._scanVisCache = null;
         if (generation === this.scanGeneration) {
           this.scanning = false;
         }
@@ -431,6 +747,11 @@
 
       const split = dom.splitTextWithWhitespace(node.nodeValue);
       if (!split.core || !split.core.trim()) return true;
+      // 已检测 = 页面所有文本节点（含中文/无需翻译/纯数字等），同一节点只计一次。
+      if (this._detectedNodes && !this._detectedNodes.has(node)) {
+        this._detectedNodes.add(node);
+        this.stats.detected += 1;
+      }
       if (!dom.isLikelyNaturalLanguage(split.core, this.publicSettings.targetLanguage)) return true;
       // 已是目标语言（如目标中文时的纯中文节点）：翻译纯属浪费算力，直接忽略。
       if (!dom.needsTranslation(split.core, this.publicSettings.targetLanguage)) return true;
@@ -464,9 +785,22 @@
 
       this.nodeRecords.set(node, record);
       this.recordsById.set(record.id, record);
-      this.stats.detected += 1;
+
+      const element = node.parentElement;
+      const metrics = this._getElementMetrics(element);
+      if (metrics.visible) {
+        // 可见且需要翻译的外文节点总数（含缓存命中/待翻/懒翻译/失败），
+        // "待翻译" = needVisible − translated − failed。
+        this.stats.needVisible += 1;
+      } else {
+        record.status = 'hidden';
+        this.stats.hidden += 1;
+        this.visibilityWatcher.add({ record, element, node });
+        return true;
+      }
 
       const cached = this._lookupCache(split.core, originalHash, fingerprint);
+      const memCached = !cached && this.memoryCache ? this.memoryCache.get(originalHash) : null;
       if (cached) {
         record.translatedCore = String(cached.translated || '');
         record.fromCache = true;
@@ -478,19 +812,22 @@
         this.renderRecord(record);
         return true;
       }
+      if (memCached && memCached.originalCore === split.core && memCached.translatedCore) {
+        record.translatedCore = memCached.translatedCore;
+        record.fromCache = true;
+        record.status = 'translated';
+        record.currentState = 'original';
+        this.stats.translated += 1;
+        this.stats.cacheHits += 1;
+        this.renderRecord(record);
+        this._scheduleCacheSave(record);
+        return true;
+      }
 
-      const element = node.parentElement;
-      const visible = element ? dom.isNodeVisible(element) : false;
-      if (visible) {
-        if (options.enqueue !== false && (this.sessionActive || this.publicSettings.autoTranslateNew)) {
-          this._queueRecordByVisibility(record, element);
-        } else {
-          record.status = 'idle';
-        }
+      if (options.enqueue !== false && (this.sessionActive || this.publicSettings.autoTranslateNew)) {
+        this._queueRecordByVisibility(record, element, metrics.rect);
       } else {
-        record.status = 'hidden';
-        this.stats.hidden += 1;
-        this.visibilityWatcher.add({ record, element, node });
+        record.status = 'idle';
       }
       return true;
     }
@@ -503,20 +840,34 @@
       if (node.nodeValue === record.expectedText) return true;
       // 站点自身修改了已处理的文本节点（React 受控文本等）。旧记录不再代表当前内容，
       // 移除后作为新文本重新处理；旧缓存保留。
+      // 防抖：站点频繁重渲染（SPA 跳转后计数/时间戳每帧刷新等）会反复把译文节点
+      // 改回原文再改回，不加保护就会进入"翻译 -> 站点重置 -> 重建 -> 翻译"死循环。
+      const now = Date.now();
+      const lastReplaced = this._replacedAt && this._replacedAt.get(node);
+      if (lastReplaced && now - lastReplaced < 2000) {
+        // 2 秒内同一节点再次变化：认定是站点自己的抖动。更新期望值避免反复触发，
+        // 但不新建记录、不重新翻译；等稳定后再走正常流程。
+        record.expectedText = node.nodeValue;
+        return true;
+      }
+      if (this._replacedAt) this._replacedAt.set(node, now);
       this._replaceRecordForChangedNode(node, record);
       return this.processTextNode(node, options);
     }
 
     _replaceRecordForChangedNode(node, record) {
       const oldStatus = record.status;
-      this._unobserveLazy(node);
+      this._unobserveLazy(node, record);
       if (oldStatus === 'translated') this.stats.translated = Math.max(0, this.stats.translated - 1);
       else if (oldStatus === 'failed') this.stats.failed = Math.max(0, this.stats.failed - 1);
       else if (oldStatus === 'hidden') this.stats.hidden = Math.max(0, this.stats.hidden - 1);
       else this.stats.pending = Math.max(0, this.stats.pending - 1);
       this.recordsById.delete(record.id);
       this.nodeRecords.delete(node);
-      this.stats.detected = Math.max(0, this.stats.detected - 1);
+      // 注意：stale/替换时不减 detected —— "已检测"是页面累计文本规模（含中文等），
+      // 由 _detectedNodes 去重，只有页面导航重置才清空。
+      // 可见记录被移除时要同步 needVisible（隐藏记录从未计入 needVisible）。
+      if (oldStatus !== 'hidden') this.stats.needVisible = Math.max(0, this.stats.needVisible - 1);
       if (oldStatus === 'hidden' && this.visibilityWatcher) {
         this.visibilityWatcher.remove({ record });
       }
@@ -525,25 +876,33 @@
     _markRecordStale(record) {
       if (!record || !this.recordsById.has(record.id)) return;
       this.recordsById.delete(record.id);
-      this._unobserveLazy(record.node);
+      this._unobserveLazy(record.node, record);
       if (record.status === 'translated') this.stats.translated = Math.max(0, this.stats.translated - 1);
       else if (record.status === 'failed') this.stats.failed = Math.max(0, this.stats.failed - 1);
       else if (record.status === 'hidden') this.stats.hidden = Math.max(0, this.stats.hidden - 1);
       else this.stats.pending = Math.max(0, this.stats.pending - 1);
-      this.stats.detected = Math.max(0, this.stats.detected - 1);
+      // 不减 detected：同 _replaceRecordForChangedNode 的说明。
+      // 可见记录移除时同步 needVisible。
+      if (record.status !== 'hidden') this.stats.needVisible = Math.max(0, this.stats.needVisible - 1);
       if (this.nodeRecords.get(record.node) === record) this.nodeRecords.delete(record.node);
       if (record.status === 'hidden' && this.visibilityWatcher) this.visibilityWatcher.remove({ record });
     }
 
-    _priorityForElement(element, base) {
+    _priorityForElement(element, base, cachedRect) {
       base = base || 0;
-      if (!element || !element.getBoundingClientRect) return base + 1000000;
+      if (!element || (!cachedRect && !element.getBoundingClientRect)) return base + 1000000;
       try {
-        // 用文档绝对 Y 坐标做优先级：严格从上往下翻译。
-        const rect = element.getBoundingClientRect();
+        const rect = cachedRect || element.getBoundingClientRect();
         if (!rect || (rect.width <= 0 && rect.height <= 0)) return base + 1000000;
-        const y = rect.top + (root.scrollY || root.pageYOffset || 0);
-        return base + Math.max(0, y);
+        const vh = root.innerHeight || 800;
+        // 视口内节点优先级最高（0..1000），其次是视口下方，最后是视口上方
+        if (rect.bottom > 0 && rect.top < vh) {
+          return base + Math.max(0, rect.top);
+        }
+        if (rect.top >= vh) {
+          return base + 10000 + (rect.top - vh);
+        }
+        return base + 50000 + Math.abs(rect.bottom);
       } catch (e) {
         return base + 1000000;
       }
@@ -553,9 +912,9 @@
      * 是否处于"当前视口附近"（上下各扩约 0.8 屏）。视口外的内容走懒翻译，
      * 等滚动接近时再入队，避免为用户根本没看到的几千个节点浪费算力。
      */
-    _nearViewport(el) {
+    _nearViewport(el, cachedRect) {
       try {
-        const r = el.getBoundingClientRect();
+        const r = cachedRect || (el && el.getBoundingClientRect && el.getBoundingClientRect());
         if (!r) return true;
         const vh = root.innerHeight || 800;
         return r.bottom > -vh * 0.8 && r.top < vh * 1.8;
@@ -566,17 +925,17 @@
 
     /**
      * 活跃会话下统一入队入口：视口附近立即翻译；远处注册懒观察，
-     * 滚动接近时自动入队（保持全局从上往下的顺序）。
+     * 滚动接近时自动入队（保持视口优先顺序）。
      */
-    _queueRecordByVisibility(record, el) {
+    _queueRecordByVisibility(record, el, cachedRect) {
       if (!this.sessionActive && !this.publicSettings.autoTranslateNew) {
         record.status = 'idle';
         return false;
       }
-      if (this._nearViewport(el) || typeof IntersectionObserver !== 'function') {
+      if (this._nearViewport(el, cachedRect) || typeof IntersectionObserver !== 'function') {
         this.stats.pending += 1;
         record.lastError = '';
-        this._enqueueRecord(record, this._priorityForElement(el));
+        this._enqueueRecord(record, this._priorityForElement(el, 0, cachedRect));
         return true;
       }
       record.status = 'idle';
@@ -589,24 +948,30 @@
       this.lazyWatcher = new IntersectionObserver((entries) => {
         let woke = false;
         for (const entry of entries) {
-          this.lazyWatcher.unobserve(entry.target);
-          const record = this.lazyPending.get(entry.target);
-          this.lazyPending.delete(entry.target);
+          // 必须先判断 isIntersecting：首次 observe 时对视口外节点也会回调 isIntersecting=false，
+          // 只有真正进入视口后才能取消观察并唤醒对应记录。
           if (!entry.isIntersecting) continue;
-          if (!record || !this.recordsById.has(record.id)) continue;
-          if (record.status !== 'idle') continue;
-          if (!record.node || !record.node.parentElement) continue;
-          if (!this.sessionActive) continue; // 会话已停：保持 idle，下次激活时接管。
-          woke = true;
-          this.stats.pending += 1;
-          record.lastError = '';
-          this._enqueueRecord(record, this._priorityForElement(record.node.parentElement));
+          this.lazyWatcher.unobserve(entry.target);
+          const set = this.lazyPending.get(entry.target);
+          this.lazyPending.delete(entry.target);
+          if (!set || !set.size) continue;
+          if (!this.sessionActive) continue;
+          for (const record of set) {
+            if (!record || !this.recordsById.has(record.id)) continue;
+            if (record.status !== 'idle') continue;
+            if (!record.node || !record.node.parentElement) continue;
+            woke = true;
+            this.stats.pending += 1;
+            record.lastError = '';
+            this._enqueueRecord(record, this._priorityForElement(record.node.parentElement));
+          }
         }
-        if (woke) this._flushPendingSoon(120);
+        if (woke) this._flushPendingSoon(this._effectiveFlushDelay());
       }, { rootMargin: '80% 0px' });
     }
 
     _observeLazy(el, record) {
+      if (!el || !record) return;
       this._ensureLazyWatcher();
       if (!this.lazyWatcher) {
         // 环境不支持 IntersectionObserver：退回立即翻译。
@@ -615,16 +980,26 @@
         this._enqueueRecord(record, this._priorityForElement(el));
         return;
       }
-      this.lazyPending.set(el, record);
-      this.lazyWatcher.observe(el);
+      let set = this.lazyPending.get(el);
+      if (!set) {
+        set = new Set();
+        this.lazyPending.set(el, set);
+        this.lazyWatcher.observe(el);
+      }
+      set.add(record);
     }
 
-    _unobserveLazy(node) {
+    _unobserveLazy(node, record) {
       const el = node && node.parentElement;
-      if (el && this.lazyPending.has(el)) {
-        this.lazyPending.delete(el);
-        try { if (this.lazyWatcher) this.lazyWatcher.unobserve(el); } catch (e) { /* ignore */ }
+      if (!el) return;
+      const set = this.lazyPending.get(el);
+      if (!set) return;
+      if (record) {
+        set.delete(record);
+        if (set.size > 0) return;
       }
+      this.lazyPending.delete(el);
+      try { if (this.lazyWatcher) this.lazyWatcher.unobserve(el); } catch (e) { /* ignore */ }
     }
 
     /* ------------------------------------------------------------------ */
@@ -651,7 +1026,9 @@
       record.lastError = '';
       if (record.partCount > 1 && record.parts && record.parts.size) record.parts.clear();
 
-      const parts = splitLongText(record.originalCore, this.publicSettings.maxTextLength);
+      const layoutPlan = buildFormatLayout(record.originalCore, this.publicSettings.maxTextLength);
+      const parts = layoutPlan.parts.length ? layoutPlan.parts : [record.originalCore];
+      record.layout = layoutPlan.parts.length ? layoutPlan.layout : [{ type: 'part', partIndex: 0 }];
       record.partCount = parts.length;
       record.parts = new Map();
 
@@ -669,7 +1046,12 @@
         this.itemsById.set(item.id, item);
         this.pendingItems.push(item);
       }
-      this._flushPendingSoon(120);
+      const { maxItems } = this._effectiveBatchConfig();
+      if (this.pendingItems.length >= maxItems && this.queueStarted && this.sessionActive) {
+        this._flushPending();
+      } else {
+        this._flushPendingSoon(this._effectiveFlushDelay());
+      }
     }
 
     _activateIdleRecords() {
@@ -722,8 +1104,8 @@
       this.pendingItems = [];
 
       items.sort((a, b) => (a.priority - b.priority) || (a.order - b.order));
-      const maxChars = this.publicSettings.maxTextLength;
-      const maxItems = this.publicSettings.batchSize;
+      const { maxItems, maxChars } = this._effectiveBatchConfig();
+      const dedupByText = new Map();
       let batch = [];
       let chars = 0;
 
@@ -732,6 +1114,7 @@
         const task = {
           id: `b${++this.batchCounter}`,
           items: batch,
+          _wireById: new Map(batch.map((it) => [it.id, it])),
           priority: batch.reduce((s, it) => s + it.priority, 0) / batch.length,
           parseRecovery: 0,
           createdAt: Date.now()
@@ -743,20 +1126,98 @@
       };
 
       for (const item of items) {
-        const itemChars = item.text.length;
+        const r = item.record;
+        // 优先命中会话内内存缓存（例如刚刚翻完的相同短语）
+        if (item.partCount <= 1 && this.memoryCache) {
+          const mem = this.memoryCache.get(r.originalHash);
+          if (mem && mem.originalCore === r.originalCore && mem.translatedCore) {
+            if (r.status !== 'translated') {
+              this.stats.pending = Math.max(0, this.stats.pending - 1);
+              this.stats.translated += 1;
+              this.stats.cacheHits += 1;
+            }
+            r.translatedCore = mem.translatedCore;
+            r.fromCache = true;
+            r.status = 'translated';
+            r.isPartial = false;
+            r.updatedAt = Date.now();
+            this.renderRecord(r);
+            this._scheduleCacheSave(r);
+            continue;
+          }
+        }
+
+        // 同批次相同原文去重：只发一条请求，译文回填给所有订阅节点
+        if (item.partCount <= 1 && dedupByText.has(item.text)) {
+          dedupByText.get(item.text).subscribers.push(item);
+          continue;
+        }
+
+        const wireItem = { ...item, subscribers: [item] };
+        if (item.partCount <= 1) dedupByText.set(item.text, wireItem);
+
+        const itemChars = wireItem.text.length;
         if (batch.length && (batch.length >= maxItems || chars + itemChars > maxChars)) pushBatch();
-        batch.push(item);
+        batch.push(wireItem);
         chars += itemChars;
       }
       pushBatch();
     }
 
+    async _runWindowBuiltinAI(task, signal, onEntry) {
+      try {
+        const res = await NS.builtinAI.translateBatch(task.items, this.publicSettings.targetLanguage, {
+          signal,
+          concurrency: 3,
+          onEntry: (entry) => {
+            if (!entry) return;
+            try { onEntry({ id: entry.id, text: String(entry.text || '') }, true); } catch (err) { logger.warn('onEntry error', err); }
+          }
+        });
+        return {
+          entries: (res && res.entries) || new Map(),
+          fullText: '',
+          missing: (res && res.missing) || []
+        };
+      } catch (err) {
+        if (isAbortError(err) || (signal && signal.aborted)) throw err;
+        if (this.publicSettings && this.publicSettings.autoFallback !== false) {
+          try {
+            const resp = await this._send({
+              type: 'provider.markFailedAndFallback',
+              failedProviderId: 'builtin-ai',
+              error: errorMessage(err)
+            });
+            if (resp && resp.ok && !resp.exhausted && resp.publicSettings) {
+              this.publicSettings = settingsLib.sanitizePublic(resp.publicSettings);
+              if (this.queue) this.queue.concurrency = this._effectiveConcurrency();
+              this._rollbackTaskPartials(task);
+              return this._runStreamPort(task, signal, onEntry);
+            }
+          } catch (fallbackErr) {
+            logger.warn('builtin-ai fallback failed', fallbackErr);
+          }
+        }
+        throw err;
+      }
+    }
+
     /**
-     * 通过 Port 调用 background 的流式翻译。
+     * 通过 Port 或浏览器内置 AI 执行批量翻译（支持高优先级不可用时自动顺延）。
      * @param {Function} [onReasoning] 收到模型思维链增量时回调 (addedText:string, totalChars:number)
      * @returns Promise<{entries:Map, fullText:string, missing:string[]}>
      */
     _runPortTranslation(task, signal, onEntry, onReasoning) {
+      if (this.publicSettings
+        && this.publicSettings.activeProviderType === 'builtin-ai'
+        && NS.builtinAI
+        && NS.builtinAI.isAvailable()) {
+        return this._runWindowBuiltinAI(task, signal, onEntry);
+      }
+      return this._runStreamPort(task, signal, onEntry, onReasoning);
+    }
+
+    _runStreamPort(task, signal, onEntry, onReasoning) {
       return new Promise((resolve, reject) => {
         let port;
         try {
@@ -766,7 +1227,8 @@
           return;
         }
         const knownIds = new Set(task.items.map((it) => it.id));
-        const parser = new StreamingJsonlParser(knownIds);
+        let parser = new StreamingJsonlParser(knownIds);
+        const structuredEntries = new Map();
         const emitted = new Set();
         let settled = false;
 
@@ -787,10 +1249,40 @@
 
         port.onMessage.addListener((msg) => {
           if (!msg || msg.batchId !== task.id) return;
+          if (msg.type === 'resetBatch') {
+            parser = new StreamingJsonlParser(knownIds);
+            structuredEntries.clear();
+            emitted.clear();
+            this._rollbackTaskPartials(task);
+            return;
+          }
+          if (msg.type === 'providerSwitched') {
+            if (this.publicSettings) {
+              this.publicSettings.activeProviderId = msg.providerId || this.publicSettings.activeProviderId;
+              this.publicSettings.activeProviderName = msg.providerName || this.publicSettings.activeProviderName;
+            }
+            return;
+          }
+          if (msg.type === 'delegateBuiltinAI') {
+            settled = true;
+            try { if (signal && signal.removeEventListener) signal.removeEventListener('abort', onAbort); } catch (e) { /* ignore */ }
+            try { port.disconnect(); } catch (e) { /* ignore */ }
+            this._runWindowBuiltinAI(task, signal, onEntry).then(resolve, reject);
+            return;
+          }
           if (msg.type === 'reasoning') {
-            // 模型正在输出思维链（未开始正文）。转发增量文本供浮层展示。
             if (onReasoning) {
               try { onReasoning(String(msg.added || ''), Number(msg.total) || 0); } catch (err) { /* ignore */ }
+            }
+            return;
+          }
+          if (msg.type === 'entries' && Array.isArray(msg.entries)) {
+            for (const e of msg.entries) {
+              if (!e || !knownIds.has(e.id) || emitted.has(e.id)) continue;
+              const text = String(e.text || '');
+              emitted.add(e.id);
+              structuredEntries.set(e.id, text);
+              try { onEntry({ id: e.id, text }, true); } catch (err) { logger.warn('onEntry error', err); }
             }
             return;
           }
@@ -799,13 +1291,29 @@
             if (delta) {
               const updates = parser.push(delta);
               for (const e of updates) {
-                // 完整条目每个 id 只发一次；partial 条目随增量反复发送，直到该 id 完成。
                 if (emitted.has(e.id)) continue;
                 if (!e.partial) emitted.add(e.id);
                 try { onEntry({ id: e.id, text: String(e.text || '') }, false); } catch (err) { logger.warn('onEntry error', err); }
               }
             }
           } else if (msg.type === 'done') {
+            if (msg.structured) {
+              if (Array.isArray(msg.entries)) {
+                for (const e of msg.entries) {
+                  if (!e || !knownIds.has(e.id)) continue;
+                  const text = String(e.text || '');
+                  if (!structuredEntries.has(e.id)) structuredEntries.set(e.id, text);
+                  if (!emitted.has(e.id)) {
+                    emitted.add(e.id);
+                    try { onEntry({ id: e.id, text }, true); } catch (err) { logger.warn('onEntry error', err); }
+                  }
+                }
+              }
+              const missing = Array.from(knownIds).filter((id) => !structuredEntries.has(id));
+              finish({ entries: structuredEntries, fullText: '', missing });
+              try { port.disconnect(); } catch (e) { /* ignore */ }
+              return;
+            }
             const fullText = String(msg.fullText || '');
             const finalUpdates = parser.finalize();
             for (const e of finalUpdates) {
@@ -813,7 +1321,6 @@
               emitted.add(e.id);
               try { onEntry(e, true); } catch (err) { logger.warn('onEntry error', err); }
             }
-            // 兜底解析：某些模型流结束时不输出换行，或输出 JSON 数组/围栏。
             const entries = new Map(parser.getAll());
             try {
               const fallback = parseFullOutput(fullText, knownIds);
@@ -856,6 +1363,7 @@
           port.postMessage({
             type: 'translateBatch',
             batchId: task.id,
+            clientHasBuiltinAI: !!(NS.builtinAI && NS.builtinAI.isAvailable()),
             items: task.items.map((it) => ({ id: it.id, text: it.text }))
           });
         } catch (err) {
@@ -874,14 +1382,20 @@
         err.name = 'AbortError';
         throw err;
       }
+      if (!task._wireById) {
+        task._wireById = new Map(task.items.map((it) => [it.id, it]));
+      }
       const knownIds = new Set(task.items.map((it) => it.id));
       const { entries, missing } = await this._runPortTranslation(task, signal, (entry, final) => {
         this._applyEntry(task, entry, final);
       });
 
-      for (const item of task.items) {
-        if (!entries.has(item.id) || !String(entries.get(item.id) || '').trim()) continue;
-        this._finalizeRecordIfComplete(item.record, task);
+      for (const wireItem of task.items) {
+        if (!entries.has(wireItem.id) || !String(entries.get(wireItem.id) || '').trim()) continue;
+        const subs = wireItem.subscribers || [wireItem];
+        for (const sub of subs) {
+          this._finalizeRecordIfComplete(sub.record, task);
+        }
       }
 
       const finalMissing = Array.from(knownIds).filter((id) => {
@@ -891,40 +1405,42 @@
     }
 
     _applyEntry(task, entry, final) {
-      const item = this.itemsById.get(entry.id);
-      if (!item || !item.record) return;
-      const record = item.record;
+      const wireItem = (task && task._wireById && task._wireById.get(entry.id)) || this.itemsById.get(entry.id);
+      if (!wireItem) return;
       const text = String(entry.text || '');
       if (!text.trim()) return;
-      if (record.status === 'translated') return;
-      if (record.status === 'failed') {
-        this.stats.failed = Math.max(0, this.stats.failed - 1);
-        this.stats.pending += 1;
-      }
-      record.status = 'translating';
-      record.lastError = '';
-      if (item.partCount <= 1) {
-        record.translatedCore = text;
-        record.isPartial = !final;
-        this.renderRecord(record);
-      } else {
-        if (!record.parts) record.parts = new Map();
-        record.parts.set(item.partIndex, text);
-        // 多段节点：只显示从第 0 段开始连续完成的前缀。
-        let prefix = '';
-        let continuous = true;
-        for (let i = 0; i < record.partCount; i += 1) {
-          const part = record.parts.get(i);
-          if (part === undefined || part === null || !String(part).trim()) {
-            continuous = false;
-            break;
-          }
-          prefix += String(part);
+      const subs = wireItem.subscribers || [wireItem];
+      for (const item of subs) {
+        if (!item || !item.record) continue;
+        const record = item.record;
+        if (record.status === 'translated') continue;
+        if (record.status === 'failed') {
+          this.stats.failed = Math.max(0, this.stats.failed - 1);
+          this.stats.pending += 1;
         }
-        if (prefix) {
-          record.translatedCore = prefix;
-          record.isPartial = continuous ? !final : true;
+        record.status = 'translating';
+        record.lastError = '';
+        if (item.partCount <= 1) {
+          const assembled = record.layout && record.layout.length > 1
+            ? assembleLayout(record.layout, () => text, { stopAtMissing: true }).text
+            : text;
+          record.translatedCore = assembled;
+          record.isPartial = !final;
           this.renderRecord(record);
+          if (final && this.memoryCache && record.originalHash) {
+            this.memoryCache.set(record.originalHash, { originalCore: record.originalCore, translatedCore: assembled });
+          }
+        } else {
+          if (!record.parts) record.parts = new Map();
+          record.parts.set(item.partIndex, text);
+          const assembled = record.layout
+            ? assembleLayout(record.layout, (idx) => record.parts.get(idx), { stopAtMissing: true })
+            : null;
+          if (assembled && assembled.text) {
+            record.translatedCore = assembled.text;
+            record.isPartial = assembled.complete ? !final : true;
+            this.renderRecord(record);
+          }
         }
       }
     }
@@ -933,7 +1449,15 @@
       if (!record || record.status === 'translated') return;
       let finalText = null;
       if (record.partCount <= 1) {
-        if (record.translatedCore && record.translatedCore.trim()) finalText = record.translatedCore.trim();
+        if (record.translatedCore && record.translatedCore.trim()) {
+          finalText = record.layout && record.layout.length > 1
+            ? assembleLayout(record.layout, () => record.translatedCore, { stopAtMissing: false }).text
+            : record.translatedCore.trim();
+        }
+      } else if (record.layout) {
+        const assembled = assembleLayout(record.layout, (idx) => record.parts && record.parts.get(idx), { stopAtMissing: false });
+        if (!assembled.complete) return;
+        finalText = assembled.text;
       } else {
         const parts = [];
         for (let i = 0; i < record.partCount; i += 1) {
@@ -943,7 +1467,7 @@
         }
         finalText = parts.join('');
       }
-      if (!finalText) return;
+      if (!finalText || !finalText.trim()) return;
       if (record.status !== 'translated') {
         this.stats.pending = Math.max(0, this.stats.pending - 1);
         this.stats.translated += 1;
@@ -953,6 +1477,9 @@
       record.isPartial = false;
       record.updatedAt = Date.now();
       record.currentState = 'original';
+      if (this.memoryCache && record.partCount <= 1 && record.originalHash) {
+        this.memoryCache.set(record.originalHash, { originalCore: record.originalCore, translatedCore: finalText });
+      }
       this.renderRecord(record);
       this._scheduleCacheSave(record);
     }
@@ -961,10 +1488,11 @@
       if (!missingIds || !missingIds.length) return;
       const missingItems = [];
       for (const id of missingIds) {
-        const item = this.itemsById.get(id);
-        if (!item || !item.record) continue;
-        if (item.record.status === 'translated') continue;
-        missingItems.push(item);
+        const wireItem = (task && task._wireById && task._wireById.get(id)) || this.itemsById.get(id);
+        if (!wireItem) continue;
+        const subs = (wireItem.subscribers || [wireItem]).filter((s) => s && s.record && s.record.status !== 'translated');
+        if (!subs.length) continue;
+        missingItems.push({ ...subs[0], subscribers: subs });
       }
       if (!missingItems.length) return;
 
@@ -972,6 +1500,7 @@
         const recovery = {
           id: `b${++this.batchCounter}`,
           items: missingItems,
+          _wireById: new Map(missingItems.map((it) => [it.id, it])),
           priority: (task.priority || 0) + 50,
           parseRecovery: (task.parseRecovery || 0) + 1,
           createdAt: Date.now()
@@ -982,7 +1511,12 @@
         return;
       }
 
-      const affected = new Set(missingItems.map((it) => it.record));
+      const affected = new Set();
+      for (const item of missingItems) {
+        for (const sub of (item.subscribers || [item])) {
+          if (sub && sub.record) affected.add(sub.record);
+        }
+      }
       for (const record of affected) {
         if (record.status === 'translated') continue;
         record.status = 'failed';
@@ -997,10 +1531,20 @@
       if (affected.size) this.lastError = `${affected.size} 个片段因模型输出格式不完整而失败`;
     }
 
+    _taskRecords(task) {
+      const records = new Set();
+      if (!task || !Array.isArray(task.items)) return records;
+      for (const it of task.items) {
+        for (const sub of (it.subscribers || [it])) {
+          if (sub && sub.record) records.add(sub.record);
+        }
+      }
+      return records;
+    }
+
     _rollbackTaskPartials(task) {
       if (!task) return;
-      const records = new Set(task.items.map((it) => it.record).filter(Boolean));
-      for (const record of records) {
+      for (const record of this._taskRecords(task)) {
         if (!record || record.status === 'translated' || record.status === 'failed') continue;
         record.translatedCore = null;
         record.isPartial = false;
@@ -1011,8 +1555,7 @@
     }
 
     _markTaskFailed(task, err) {
-      const records = new Set(task.items.map((it) => it.record).filter(Boolean));
-      for (const record of records) {
+      for (const record of this._taskRecords(task)) {
         if (!record || record.status === 'translated') continue;
         if (record.status === 'failed') continue;
         record.status = 'failed';
@@ -1100,6 +1643,7 @@
     async clearPageCache() {
       this.hashCache.clear();
       this.fingerprintCache.clear();
+      if (this.memoryCache) this.memoryCache.clear();
       if (this.cacheSaveTimer) {
         root.clearTimeout(this.cacheSaveTimer);
         this.cacheSaveTimer = null;
@@ -1121,7 +1665,11 @@
         if (!record.node.isConnected) continue;
         if (record.status === 'translated') this.stats.translated = Math.max(0, this.stats.translated - 1);
         else if (record.status === 'failed') this.stats.failed = Math.max(0, this.stats.failed - 1);
-        else if (record.status === 'hidden') this.stats.hidden = Math.max(0, this.stats.hidden - 1);
+        else if (record.status === 'hidden') {
+          this.stats.hidden = Math.max(0, this.stats.hidden - 1);
+          // 清缓存会把 hidden 也复位为 idle，补计 needVisible（它之前是 hidden 未计入）
+          this.stats.needVisible += 1;
+        }
         else this.stats.pending = Math.max(0, this.stats.pending - 1);
         record.translatedCore = null;
         record.isPartial = false;
@@ -1175,12 +1723,41 @@
       });
     }
 
+    _readLiveSelectionText() {
+      try {
+        const sel = root.getSelection ? root.getSelection() : null;
+        const raw = sel ? sel.toString() : '';
+        if (raw && raw.trim()) return raw;
+      } catch (e) { /* ignore */ }
+      try {
+        const el = root.document && root.document.activeElement;
+        if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT')
+          && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number'
+          && el.selectionEnd > el.selectionStart) {
+          return String(el.value || '').slice(el.selectionStart, el.selectionEnd);
+        }
+      } catch (e) { /* ignore */ }
+      return '';
+    }
+
     async translateSelection(preferredText) {
-      let text = String(preferredText || '').trim();
-      if (!text) {
-        try { text = String(root.getSelection() ? root.getSelection().toString() : '').trim(); } catch (e) { text = ''; }
+      // Chrome/Edge 右键菜单传入的 info.selectionText 会自动剥离所有换行符并压缩空白，
+      // 因此优先读取页面实时的 window.getSelection().toString() 以保留真实换行和缩进。
+      const fallback = String(preferredText || '');
+      const live = this._readLiveSelectionText();
+      let text = fallback;
+      if (live.trim()) {
+        if (!fallback.trim()) {
+          text = live;
+        } else {
+          const normLive = live.replace(/\s+/g, ' ').trim();
+          const normFallback = fallback.replace(/\s+/g, ' ').trim();
+          if (normLive === normFallback || (fallback.length >= 50000 && normLive.startsWith(normFallback))) {
+            text = live;
+          }
+        }
       }
-      if (!text) {
+      if (!text.trim()) {
         this.lastError = '未选中任何文本';
         this._notifyState(true);
         return { ok: false, error: this.lastError };
@@ -1195,50 +1772,34 @@
       const overlay = this._showSelectionOverlay(text);
       overlay.onCancel = () => abortController.abort();
 
-      // 关键：按换行把选区拆成独立翻译条目，译文再按原始布局拼回。
-      // 模型经常无视"保留换行"的指令（JSONL 单行约束与字符串内换行天然冲突），
-      // 因此换行结构由扩展自己恢复，不依赖模型自觉。
-      const layout = []; // {t:'br'} | {t:'item', item}
-      const items = [];
-      const paragraphs = String(text).split('\n');
-      paragraphs.forEach((rawSeg, segIndex) => {
-        if (segIndex > 0) layout.push({ t: 'br' });
-        const seg = rawSeg.replace(/\r$/, '');
-        if (!seg.trim()) return;
-        for (const chunk of splitLongText(seg, this.publicSettings.maxTextLength)) {
-          const item = {
-            id: `sel-${Date.now()}-${items.length}`,
-            recordId: null,
-            partIndex: items.length,
-            partCount: 1,
-            text: chunk,
-            priority: items.length,
-            order: items.length,
-            translated: undefined,
-            record: null
-          };
-          items.push(item);
-          layout.push({ t: 'item', item });
-        }
-      });
-      const task = { id: `sel-${Date.now()}`, items, priority: 0, parseRecovery: 0 };
+      // 关键：按换行与每行前后空白把选区拆成独立翻译条目，译文再按原始布局拼回，
+      // 严格保留换行、空行和缩进，不依赖模型自觉。
+      const { layout, parts: textParts } = buildFormatLayout(text, this.publicSettings.maxTextLength);
+      const stamp = Date.now();
+      const items = textParts.map((chunk, idx) => ({
+        id: `sel-${stamp}-${idx}`,
+        recordId: null,
+        partIndex: idx,
+        partCount: textParts.length,
+        text: chunk,
+        priority: idx,
+        order: idx,
+        translated: undefined,
+        record: null
+      }));
+      const task = { id: `sel-${stamp}`, items, priority: 0, parseRecovery: 0 };
 
       /**
        * 按布局重排译文。stopAtMissing=true 时只输出连续完成的前缀（流式显示）。
        */
       const joinLayout = (stopAtMissing, entriesMap) => {
-        let out = '';
-        for (const l of layout) {
-          if (l.t === 'br') { out += '\n'; continue; }
-          const fromEntry = entriesMap ? entriesMap.get(l.item.id) : undefined;
-          const t = (fromEntry !== undefined && fromEntry !== null) ? String(fromEntry) : l.item.translated;
-          if (t === undefined || t === null || !String(t).trim()) {
-            if (stopAtMissing) break;
-            continue;
-          }
-          out += t;
-        }
-        return out;
+        const res = assembleLayout(layout, (partIndex) => {
+          const item = items[partIndex];
+          if (!item) return undefined;
+          const fromEntry = entriesMap ? entriesMap.get(item.id) : undefined;
+          return (fromEntry !== undefined && fromEntry !== null) ? String(fromEntry) : item.translated;
+        }, { stopAtMissing });
+        return res.text;
       };
 
       let attempt = 0;
@@ -1259,9 +1820,9 @@
           if (signal.aborted) throw this._makeAbortError();
           const parts = joinLayout(false, entries);
           if (!parts.trim() || missing.length) throw new Error('模型没有返回完整译文');
-          overlay.finish(parts.replace(/\n{3,}/g, '\n\n').trim());
+          overlay.finish(parts);
           this.selectionAbort = null;
-          return { ok: true, translated: parts.trim() };
+          return { ok: true, translated: parts };
         } catch (err) {
           lastErr = err;
           if (signal.aborted || isAbortError(err)) {
@@ -1536,7 +2097,7 @@
       for (const node of textNodes) {
         if (!node || !node.isConnected) continue;
         if (node.nodeType !== 3 || !node.nodeValue || !node.nodeValue.trim()) continue;
-        if (dom.findExcludedAncestor(node, this.publicSettings)) continue;
+        if (dom.findExcludedAncestor(node, this.publicSettings, this.siteRule)) continue;
         const existing = this.nodeRecords.get(node);
         if (existing) {
           if (node.nodeValue !== existing.expectedText) {
@@ -1547,40 +2108,49 @@
         // 新增节点：低优先级处理，避免与全页扫描竞争。
         this.processTextNode(node, { enqueue: this._shouldAutoEnqueue(), priorityBase: 50000 });
       }
-      this._flushPendingSoon(200);
+      this._flushPendingSoon(this._effectiveFlushDelay());
     }
 
     _scanDynamicRootsSoon(roots) {
       if (!roots || !roots.length) return;
+      const existingSet = new Set(this.dynamicRoots);
       for (const r of roots) {
-        if (!this.dynamicRoots.includes(r)) this.dynamicRoots.push(r);
+        if (!r || !r.isConnected || existingSet.has(r)) continue;
+        if (r.nodeType === 1 && (dom.shouldExcludeElement(r, this.publicSettings, this.siteRule) || dom.isEditableElement(r))) continue;
+        if (dom.findExcludedAncestor(r, this.publicSettings, this.siteRule)) continue;
+        if (this.dynamicRoots.some((prev) => prev && prev.isConnected && prev.contains && prev.contains(r))) continue;
+        existingSet.add(r);
+        this.dynamicRoots.push(r);
       }
+      if (!this.dynamicRoots.length) return;
       if (this.dynamicRootsTimer) root.clearTimeout(this.dynamicRootsTimer);
       this.dynamicRootsTimer = root.setTimeout(() => {
         this.dynamicRootsTimer = null;
         this._runDynamicScans();
-      }, 220);
+      }, 150);
     }
 
     async _runDynamicScans() {
       if (this.dynamicScanRunning) return;
       this.dynamicScanRunning = true;
+      this._scanVisCache = new WeakMap();
       try {
         while (this.dynamicRoots.length) {
-          const current = this.dynamicRoots.splice(0, 3);
-          for (const subtree of current) {
-            if (!subtree || !subtree.isConnected) continue;
-            await pageScanner.scanTextNodes(subtree, {
-              settings: this.publicSettings,
-              chunkSize: 100,
-              timeBudget: 10,
-              onNode: (node) => this.processTextNode(node, { enqueue: this._shouldAutoEnqueue(), priorityBase: 60000 })
-            });
-          }
+          const current = this.dynamicRoots.splice(0, 20).filter((sub) => sub && sub.isConnected);
+          if (!current.length) continue;
+          await pageScanner.scanTextNodes(current, {
+            settings: this.publicSettings,
+            siteRule: this.siteRule,
+            chunkSize: 160,
+            timeBudget: 12,
+            onNode: (node) => this.processTextNode(node, { enqueue: this._shouldAutoEnqueue(), priorityBase: 60000 })
+          });
+          this._scanVisCache = new WeakMap();
           this._flushPending();
           await pageScanner.yieldToUI();
         }
       } finally {
+        this._scanVisCache = null;
         this.dynamicScanRunning = false;
         this._notifyState(true);
       }
@@ -1599,6 +2169,8 @@
         return;
       }
       this.stats.hidden = Math.max(0, this.stats.hidden - 1);
+      // 隐藏 -> 可见：计入"可见需翻译"数
+      this.stats.needVisible += 1;
       const el = node.parentElement;
       record.status = 'idle';
       if (this._shouldAutoEnqueue() && el) {
@@ -1614,10 +2186,13 @@
       let status = 'idle';
       const queueActive = this.queue ? this.queue.activeCount : 0;
       const queueSize = this.queue ? this.queue.size : 0;
+      // 待翻译 = 可见且需要翻译、还没翻译完成的节点数（needVisible - 已翻译 - 失败）。
+      // 与 stats.pending（已入队数）区分；隐藏节点不计入（滚动可见后自动加入）。
+      const remaining = Math.max(0, this.stats.needVisible - this.stats.translated - this.stats.failed);
       if (this.scanning) status = 'scanning';
       else if (queueActive > 0 || queueSize > 0) status = 'translating';
       else if (this.stats.failed > 0 && this.sessionActive) status = 'error';
-      else if (this.sessionActive && this.stats.pending === 0) status = 'completed';
+      else if (this.sessionActive && remaining === 0) status = 'completed';
       return {
         ok: true,
         pageUrl: this.pageUrl,
@@ -1630,6 +2205,8 @@
         detected: this.stats.detected,
         translated: this.stats.translated,
         pending: this.stats.pending,
+        remaining,
+        needVisible: this.stats.needVisible,
         failed: this.stats.failed,
         hidden: this.stats.hidden,
         cacheHits: this.stats.cacheHits,
@@ -1637,6 +2214,12 @@
         queueActive,
         lastError: this.lastError,
         settings: {
+          activeProviderId: this.publicSettings && this.publicSettings.activeProviderId,
+          activeProviderType: this.publicSettings && this.publicSettings.activeProviderType,
+          activeProviderName: this.publicSettings && this.publicSettings.activeProviderName,
+          activeProviderBadge: this.publicSettings && this.publicSettings.activeProviderBadge,
+          autoFallback: !!(this.publicSettings && this.publicSettings.autoFallback),
+          providersSummary: (this.publicSettings && this.publicSettings.providersSummary) || [],
           targetLanguage: this.publicSettings && this.publicSettings.targetLanguage,
           model: this.publicSettings && this.publicSettings.model,
           streaming: this.publicSettings && this.publicSettings.streaming,
@@ -1701,5 +2284,5 @@
     }
   }
 
-  NS.contentController = { ContentController };
+  NS.contentController = { ContentController, buildFormatLayout, assembleLayout };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

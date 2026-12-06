@@ -19,11 +19,11 @@
   </section>
 
   <section class="stats">
-    <div class="stat"><span id="detected">0</span><label>已检测</label></div>
-    <div class="stat"><span id="translated">0</span><label>已翻译</label></div>
-    <div class="stat"><span id="pending">0</span><label>待翻译</label></div>
-    <div class="stat"><span id="failed">0</span><label>失败</label></div>
-    <div class="stat"><span id="hidden">0</span><label>隐藏</label></div>
+    <div class="stat" title="已过语言过滤、需要翻译的节点数（纯中文/已是目标语言的节点不计入）"><span id="detected">0</span><label>需翻译</label></div>
+    <div class="stat" title="已经翻译完成的节点数"><span id="translated">0</span><label>已翻译</label></div>
+    <div class="stat" title="还没翻译完的节点数 = 需翻译 − 已翻译 − 失败（含视口外懒加载与隐藏节点）"><span id="pending">0</span><label>未翻译</label></div>
+    <div class="stat" title="翻译失败的节点数"><span id="failed">0</span><label>失败</label></div>
+    <div class="stat" title="未翻译节点中当前不在视口内/折叠隐藏的部分，滚动或展开后会自动翻译"><span id="hidden">0</span><label>其中隐藏</label></div>
   </section>
 
   <section class="status-row">
@@ -31,6 +31,13 @@
     <span id="statusBadge" class="badge idle">Idle</span>
     <span id="viewBadge" class="badge view">译文</span>
   </section>
+
+  <section class="provider-row">
+    <label for="providerSelect">翻译服务</label>
+    <select id="providerSelect" title="切换当前使用的翻译接口"></select>
+    <button id="redetectBtn" class="mini-btn" title="从最高优先级（#1）依次重新检测直到找到可用服务">🔄 重新检测</button>
+  </section>
+  <div id="redetectStatus" class="redetect-status hidden"></div>
 
   <div id="lastError" class="error-box hidden"></div>
 
@@ -105,6 +112,8 @@
   <script src="../utils/hash.js"></script>
   <script src="../utils/logger.js"></script>
   <script src="../storage/defaults.js"></script>
+  <script src="../translation/lang-codes.js"></script>
+  <script src="../translation/builtin-ai.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

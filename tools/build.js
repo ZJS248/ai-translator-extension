@@ -8,6 +8,8 @@ const BACKGROUND_FILES = [
   'src/utils/hash.js',
   'src/utils/logger.js',
   'src/storage/defaults.js',
+  'src/translation/lang-codes.js',
+  'src/translation/builtin-ai.js',
   'src/translation/prompts.js',
   'src/translation/api-client.js',
   'src/storage/idb.js',
